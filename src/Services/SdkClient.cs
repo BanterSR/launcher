@@ -1,86 +1,88 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization.Metadata;
 using Momoko.Launcher.Core;
-using Momoko.Launcher.Games;
 
 namespace Momoko.Launcher.Services;
 
-// Game server SDK: exchanges a Momoko launch ticket for an SDK session
-// (POST /passport/ticket-login). The developer build can also log in with a
-// game account and password (POST /account/login) to test a server directly.
+// 游戏服务器 SDK 的登录：用 Momoko 启动票据换游戏会话（POST /passport/ticket-login {ticket}，Momoko 约定的接口）；
+// 开发版还能用游戏账号密码直接登录（POST /account/login，只有以 -tags dev 编译的游戏服务器提供）。
+// 回包由游戏自己定义，启动器不解读：顶层的字符串、数字与布尔字段原样交给游戏的 Hook（SdkSession）。出错时回 {error:{message}}。
 internal sealed class SdkClient:IDisposable
 {
+    private const int FieldLimit=4096;
     private readonly HttpClient http=new(new HttpClientHandler{UseProxy=false}){Timeout=TimeSpan.FromSeconds(20)};
 
-    public async Task<SdkSession> TicketLoginAsync(string sdkOrigin,string ticket,CancellationToken cancellation)
-    {
-        var reply=await PostAsync(sdkOrigin,"/passport/ticket-login",new SdkTicketRequest(ticket),
-            LauncherJson.Default.SdkTicketRequest,LauncherJson.Default.SdkSessionReply,cancellation);
-        return Validate(reply,true);
-    }
+    public Task<SdkSession> TicketLoginAsync(string origin,string ticket,CancellationToken cancellation)
+        =>PostAsync(origin,"/passport/ticket-login",JsonSerializer.Serialize(new SdkTicketRequest(ticket),LauncherJson.Default.SdkTicketRequest),cancellation);
 
 #if DEV
-    // Developer build: game account password login for test servers.
-    public async Task<SdkSession> PasswordLoginAsync(string sdkOrigin,string account,string password,CancellationToken cancellation)
-    {
-        var reply=await PostAsync(sdkOrigin,"/account/login",new SdkPasswordRequest(account,password),
-            LauncherJson.Default.SdkPasswordRequest,LauncherJson.Default.SdkSessionReply,cancellation);
-        return Validate(reply,false);
-    }
+    public Task<SdkSession> PasswordLoginAsync(string origin,string account,string password,CancellationToken cancellation)
+        =>PostAsync(origin,"/account/login",JsonSerializer.Serialize(new SdkPasswordRequest(account,password),LauncherJson.Default.SdkPasswordRequest),cancellation);
 #endif
 
-    private static SdkSession Validate(SdkSessionReply? reply,bool ticket)
+    private async Task<SdkSession> PostAsync(string origin,string path,string body,CancellationToken cancellation)
     {
-        if(reply is null||string.IsNullOrEmpty(reply.IdToken)||string.IsNullOrEmpty(reply.RefreshToken)||reply.RefreshToken.Length>=4096||
-            string.IsNullOrEmpty(reply.PlatformToken)||reply.PlatformToken.Length>=4096||
-            string.IsNullOrEmpty(reply.UserId)||reply.UserId.Length>=128||(ticket&&string.IsNullOrEmpty(reply.PlayerId)))
-            throw new InvalidDataException("游戏服务器返回的会话字段缺失或过长。");
-        return new SdkSession(reply.IdToken,reply.PlatformToken,reply.RefreshToken,reply.UserId,reply.PlayerId??"",reply.PublicUserId??"");
-    }
-
-    private async Task<TReply?> PostAsync<TBody,TReply>(string origin,string path,TBody body,JsonTypeInfo<TBody> bodyType,
-        JsonTypeInfo<TReply> replyType,CancellationToken cancellation)
-    {
-        using var content=new StringContent(JsonSerializer.Serialize(body,bodyType),Encoding.UTF8,"application/json");
+        using var content=new StringContent(body,Encoding.UTF8,"application/json");
         HttpResponseMessage response;
         try{response=await http.PostAsync(origin.TrimEnd('/')+path,content,cancellation);}
-        catch(HttpRequestException error){throw new SdkException(0,"","无法连接游戏服务器："+error.Message);}
-        catch(TaskCanceledException) when(!cancellation.IsCancellationRequested){throw new SdkException(0,"","连接游戏服务器超时。");}
+        catch(HttpRequestException error){throw new SdkException("无法连接游戏服务器："+error.Message);}
+        catch(TaskCanceledException) when(!cancellation.IsCancellationRequested){throw new SdkException("连接游戏服务器超时。");}
         using(response)
         {
             var text=await response.Content.ReadAsStringAsync(cancellation);
             if(!response.IsSuccessStatusCode)throw SdkException.From(response.StatusCode,text);
-            try{return JsonSerializer.Deserialize(text,replyType);}
+            var fields=new Dictionary<string,string>(StringComparer.Ordinal);
+            try
+            {
+                using var document=JsonDocument.Parse(text);
+                if(document.RootElement.ValueKind!=JsonValueKind.Object)throw new InvalidDataException("游戏服务器返回了无法识别的内容。");
+                foreach(var item in document.RootElement.EnumerateObject())
+                {
+                    var value=item.Value.ValueKind switch
+                    {
+                        JsonValueKind.String=>item.Value.GetString(),
+                        JsonValueKind.Number=>item.Value.GetRawText(),
+                        JsonValueKind.True=>"true",
+                        JsonValueKind.False=>"false",
+                        _=>null
+                    };
+                    if(value is null||value.Length==0)continue;
+                    if(value.Length>=FieldLimit||value.Any(char.IsControl)||item.Name.Length is 0 or >64||!item.Name.All(char.IsAsciiLetterOrDigit))
+                        throw new InvalidDataException("游戏服务器返回的会话字段无效："+item.Name);
+                    fields[item.Name]=value;
+                }
+            }
             catch(JsonException){throw new InvalidDataException("游戏服务器返回了无法识别的内容。");}
+            return new SdkSession(fields);
         }
     }
 
     public void Dispose()=>http.Dispose();
 }
 
-internal sealed class SdkException(int status,string code,string message):Exception(message)
+// 游戏服务器登录回包的顶层字段（字段名 → 值）。
+internal sealed record SdkSession(IReadOnlyDictionary<string,string> Fields)
 {
-    public int Status { get; }=status;
-    public string Code { get; }=code;
+    public string? this[string name]=>Fields.TryGetValue(name,out var value)?value:null;
+}
 
+internal sealed class SdkException(string message):Exception(message)
+{
     public static SdkException From(HttpStatusCode status,string body)
     {
         var code="";
         try{code=JsonSerializer.Deserialize(body,LauncherJson.Default.SdkErrorReply)?.Error?.Message??"";}
         catch(JsonException){}
-        var message=code switch
+        return new SdkException(code switch
         {
-            "INVALID_TICKET"=>"启动票据无效或已过期，请重试。",
+            "INVALID_TICKET"=>"登录游戏失败，请稍后再试。",
             "PLAYER_NOT_FOUND"=>"游戏服务器上找不到这个游戏账号。",
             "account banned"=>"这个游戏账号处于封禁期。",
-            "TICKET_LOGIN_DISABLED"=>"游戏服务器没有开启通行证登录。",
             "invalid account or password"=>"游戏账号或密码不正确。",
             ""=>$"游戏服务器返回错误（HTTP {(int)status}）。",
             _=>"游戏服务器返回错误："+code
-        };
-        return new SdkException((int)status,code,message);
+        });
     }
 }
 
@@ -88,6 +90,5 @@ internal sealed record SdkTicketRequest(string Ticket);
 #if DEV
 internal sealed record SdkPasswordRequest(string Account,string Password);
 #endif
-internal sealed record SdkSessionReply(string? IdToken,string? PlatformToken,string? RefreshToken,string? UserId,string? PlayerId,string? PublicUserId);
 internal sealed record SdkErrorReply(SdkErrorBody? Error);
 internal sealed record SdkErrorBody(string? Message);

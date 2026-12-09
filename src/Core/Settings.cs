@@ -12,6 +12,9 @@ internal sealed class LauncherSettings
     public string DeviceId { get; set; } = "";
     public string? Selected { get; set; }
     public AccountProfile? Account { get; set; }
+    // The launch targets last loaded for the signed-in passport: shown at
+    // startup with the cached media while Momoko is asked again.
+    public Services.MomokoLaunchServer[]? Servers { get; set; }
     public Dictionary<string,GameSettings> Games { get; set; } = new();
     public DeveloperSettings Developer { get; set; } = new();
 
@@ -30,6 +33,8 @@ internal sealed class LauncherSettings
         settings.Games??=new();
         settings.Developer??=new();
         settings.Developer.Servers??=new();
+        settings.Developer.Hooks??=new();
+        foreach(var game in settings.Games.Values)game.Values??=new();
         return settings;
     }
 
@@ -51,10 +56,10 @@ internal sealed class LauncherSettings
 internal sealed class GameSettings
 {
     public string? Executable { get; set; }
-    public bool Localization { get; set; }
-    // Games whose module supports it: the game window can be resized freely
-    // (gakumas: within the client's portrait/landscape aspect range).
-    public bool FreeResolution { get; set; } = true;
+    // Values of the settings the game's Hook package lists in game.json, by
+    // item id: true / false for a toggle, a string for a text item. Items not
+    // saved yet use the default from game.json.
+    public Dictionary<string,JsonElement> Values { get; set; } = new();
 }
 
 // Shown on the account chip and the passport card while the passport is
@@ -76,10 +81,11 @@ internal sealed class AccountProfile
 internal sealed class DeveloperSettings
 {
     public string? Momoko { get; set; }
-    public bool ClientConsole { get; set; } = true;
-    public string Font { get; set; } = @"C:\Windows\Fonts\msyh.ttc";
     public string Arguments { get; set; } = "";
     public Dictionary<string,DeveloperServer> Servers { get; set; } = new();
+    // A local, unencrypted Hook package (.mhook) per game id, used instead of
+    // the one from Momoko.
+    public Dictionary<string,string> Hooks { get; set; } = new();
 }
 
 internal sealed class DeveloperServer

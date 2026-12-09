@@ -2,9 +2,10 @@
 rem Builds both launcher editions, each as one executable:
 rem   dist\user\MomokoLauncher.exe      NativeAOT, size-optimised, for players
 rem   dist\dev\MomokoLauncher.Dev.exe   developer build (DEV symbol, framework-dependent single file)
-rem Needs the MSVC x64 environment for NativeAOT linking and the version.dll
-rem hook: run from a "x64 Native Tools" prompt, call vcvars64.bat / a portable
-rem MSVC setup first, or let this script find Visual Studio through vswhere.
+rem Needs the MSVC x64 environment for NativeAOT linking: run from a "x64 Native
+rem Tools" prompt, call vcvars64.bat / a portable MSVC setup first, or let this
+rem script find Visual Studio through vswhere. Game Hook packages are built in
+rem each game's project (client\windows-hook\pack.cmd), not here.
 rem Each edition is published to obj\publish\<edition> and only the executable
 rem is copied to dist\<edition>; data\ and log\ written there at run time stay.
 rem Usage: build.cmd [version]. A version X.Y.Z is compiled into both editions;

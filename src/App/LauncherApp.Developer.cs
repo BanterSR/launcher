@@ -9,8 +9,10 @@ namespace Momoko.Launcher.App;
 
 // Developer-build features. They are compiled only with the DEV symbol
 // (dotnet publish -p:Edition=Dev); the user build gets the fixed behaviour in
-// the #else branch: Momoko and server origins from launcher.json and Momoko,
-// passport login only, no client console, default font, no extra arguments.
+// the #else branch: the built-in Momoko, server origins from Momoko, passport
+// login only, Hook packages from Momoko, no extra arguments. Game settings
+// marked developer in game.json (client console, GM panel, ...) are shown by
+// the generic settings panel and use their defaults in the user build.
 internal sealed partial class LauncherApp
 {
 #if DEV
@@ -44,7 +46,8 @@ internal sealed partial class LauncherApp
                     var value=Text(root,"value").Trim();
                     settings.Developer.Momoko=value.Length==0?null:Origins.Normalize(value,"Momoko 地址");
                     SaveSettings();
-                    CancelAuthorization();accessToken=null;refreshToken=null;apps=[];settings.Account=null;
+                    CancelAuthorization();accessToken=null;refreshToken=null;apps=[];settings.Account=null;settings.Servers=null;
+                    foreach(var game in games.Values){game.Package=null;game.Description=null;game.Hook="loading";game.HookError=null;}
                     momoko.SetOrigin(MomokoOrigin);
                     LauncherLog.Write("Momoko 地址："+MomokoOrigin);
                     Run(RestoreAsync);
@@ -84,14 +87,24 @@ internal sealed partial class LauncherApp
                     Publish();
                 });
                 return true;
-            case "dev.console":
-                settings.Developer.ClientConsole=root.TryGetProperty("value",out var console)&&console.ValueKind==JsonValueKind.True;
-                SaveSettings();Publish();
+            // 本地启动组件：不加密的 .mhook，留空用 Momoko 的。
+            case "dev.hook":
+            {
+                var game=Text(root,"game");
+                if(game.Length==0||GameOf(game).Status!="idle")return true;
+                Guard(()=>
+                {
+                    var value=Text(root,"value").Trim().Trim('"');
+                    if(value.Length==0)settings.Developer.Hooks.Remove(game);
+                    else settings.Developer.Hooks[game]=Path.GetFullPath(value);
+                    SaveSettings();
+                    LauncherLog.Write($"[{game}] 启动组件来源："+(value.Length==0?"Momoko":settings.Developer.Hooks[game]));
+                });
+                var state=GameOf(game);
+                state.Package=null;state.Description=null;state.Hook="loading";state.HookError=null;
+                Run(()=>LoadHookAsync(game));
                 return true;
-            case "dev.font":
-                settings.Developer.Font=Text(root,"value").Trim();
-                SaveSettings();Publish();
-                return true;
+            }
             case "dev.args":
                 settings.Developer.Arguments=Text(root,"value");
                 SaveSettings();Publish();
@@ -124,9 +137,16 @@ internal sealed partial class LauncherApp
         return new GameEndpoints(server.Sdk??endpoints.Sdk,server.Game??endpoints.Game,server.Resource??endpoints.Resource);
     }
 
-    private async Task<SdkSession?> DeveloperSessionAsync(MomokoLaunchApp server,GameEndpoints endpoints,CancellationToken cancellation)
+    private string? DeveloperHook(string game)=>settings.Developer.Hooks.TryGetValue(game,out var path)&&path.Length>0?path:null;
+
+    // 这台服务器的登录方式设为“账号密码（测试）”：启动器登录的游戏用保存的账号密码登录 SDK，
+    // 在游戏内登录的游戏不接管登录，由游戏自己的 SDK 弹窗输入账号密码。两种都不经过 Momoko。
+    private bool DeveloperPasswordLogin(MomokoLaunchServer server)=>
+        settings.Developer.Servers.TryGetValue(server.Server.Id,out var developer)&&developer.LoginMethod=="password";
+
+    private async Task<SdkSession?> DeveloperSessionAsync(MomokoLaunchServer server,GameEndpoints endpoints,CancellationToken cancellation)
     {
-        if(!settings.Developer.Servers.TryGetValue(server.AppId,out var developer)||developer.LoginMethod!="password")return null;
+        if(!DeveloperPasswordLogin(server))return null;
         var stored=CredentialStore.Load(SdkCredential+endpoints.Sdk)
             ?? throw new InvalidOperationException("开发版：请先在设置里保存这台服务器的游戏账号和密码。");
         LauncherLog.Write($"[{server.Server.Game}] 正在用游戏账号密码登录 SDK… {endpoints.Sdk} 账号={stored.UserName}");
@@ -135,41 +155,42 @@ internal sealed partial class LauncherApp
 
     private void SetDeveloperStatus(string status,string pid){developerStatus=status;developerPid=pid;}
 
-    private UiDeveloper DeveloperState()=>new(MomokoOrigin,builtInMomoko,settings.Developer.ClientConsole,settings.Developer.Font,
-        settings.Developer.Arguments,developerStatus,developerPid);
+    private UiDeveloper DeveloperState()=>new(MomokoOrigin,builtInMomoko,settings.Developer.Arguments,developerStatus,developerPid);
 
-    private UiEndpoints DeveloperEndpointsState(MomokoLaunchApp server)
+    private UiEndpoints DeveloperEndpointsState(MomokoLaunchServer server)
     {
         var effective=EndpointsOf(server);
         return new UiEndpoints(effective.Sdk,effective.Game,effective.Resource,server.Endpoints.Sdk,server.Endpoints.Game,server.Endpoints.Resource);
     }
 
-    private UiDeveloperServer DeveloperServerState(MomokoLaunchApp server)
+    private UiDeveloperServer DeveloperServerState(MomokoLaunchServer server,GameState game)
     {
-        settings.Developer.Servers.TryGetValue(server.AppId,out var developer);
+        settings.Developer.Servers.TryGetValue(server.Server.Id,out var developer);
+        // 只有启动器登录的游戏保存测试账号。
         var saved=false;
-        try{saved=CredentialStore.Load(SdkCredential+EndpointsOf(server).Sdk) is not null;}
-        catch(Exception error){LauncherLog.Warn("读取测试账号失败："+error.Message);}
-        return new UiDeveloperServer(developer?.LoginMethod??"passport",developer?.Account??"",saved);
+        if(game.Description?.SignIn=="launcher")
+        {
+            try{saved=CredentialStore.Load(SdkCredential+EndpointsOf(server).Sdk) is not null;}
+            catch(Exception error){LauncherLog.Warn("读取测试账号失败："+error.Message);}
+        }
+        return new UiDeveloperServer(developer?.LoginMethod??"passport",developer?.Account??"",saved,game.Description?.Endpoints??["sdk"],
+            DeveloperHook(game.Id)??"",game.Package?.Version??"");
     }
 
-    private string LocalizationFont()=>Path.GetFullPath(string.IsNullOrWhiteSpace(settings.Developer.Font)?DefaultFont:settings.Developer.Font);
-    private bool ClientConsole()=>settings.Developer.ClientConsole;
     private IReadOnlyList<string> LaunchArguments()=>settings.Developer.Arguments.Split(' ',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
 #else
     private static string? DeveloperMomoko()=>null;
     private static void AttachDeveloperLog(){}
     private static bool OnDeveloperMessage(string type,JsonElement root)=>false;
     private static GameEndpoints DeveloperEndpoints(string id,GameEndpoints endpoints)=>endpoints;
-    private static Task<SdkSession?> DeveloperSessionAsync(MomokoLaunchApp server,GameEndpoints endpoints,CancellationToken cancellation)
+    private static string? DeveloperHook(string game)=>null;
+    private static bool DeveloperPasswordLogin(MomokoLaunchServer server)=>false;
+    private static Task<SdkSession?> DeveloperSessionAsync(MomokoLaunchServer server,GameEndpoints endpoints,CancellationToken cancellation)
         =>Task.FromResult<SdkSession?>(null);
     private static void SetDeveloperStatus(string status,string pid){}
     private static UiDeveloper? DeveloperState()=>null;
-    private static UiEndpoints? DeveloperEndpointsState(MomokoLaunchApp server)=>null;
-    private static UiDeveloperServer? DeveloperServerState(MomokoLaunchApp server)=>null;
-    private static string LocalizationFont()=>DefaultFont;
-    private static bool ClientConsole()=>false;
+    private static UiEndpoints? DeveloperEndpointsState(MomokoLaunchServer server)=>null;
+    private static UiDeveloperServer? DeveloperServerState(MomokoLaunchServer server,GameState game)=>null;
     private static IReadOnlyList<string> LaunchArguments()=>[];
 #endif
-    private const string DefaultFont=@"C:\Windows\Fonts\msyh.ttc";
 }

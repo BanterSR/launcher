@@ -6,11 +6,13 @@
 2. 用**客户端应用 ID** 指明目标服务器，向 Momoko 申请一次性启动票据。
 3. 用票据向这台游戏服务器的 SDK 换取游戏会话。
 
-游戏服务器不是 OIDC 客户端，Momoko 不提供面向玩家的 OIDC 授权页。游戏内的账号引继由通行证绑定决定（第 7 节）。游戏账号密码直接登录游戏服务器只存在于开发构建（第 8 节）。
+游戏服务器不是 OIDC 客户端，Momoko 不提供面向玩家的 OIDC 授权页。通行证与游戏之间只有使用权限：游戏账号由游戏服务器在通行证用户第一次用启动票据登录时自动建好（第 6、7 节）。游戏账号密码直接登录游戏服务器只存在于开发构建（第 8 节）。
+
+在游戏自己的登录界面登录的游戏（如蓝色星原）在游戏请求登录时才走第 1–3 步，见第 9 节「PC 启动器」。
 
 ## 1. 通行证登录（浏览器授权）
 
-通行证服务地址记作 `{momoko}`（Momoko `passport.public_url`，例如 `https://user.alsl.xyz`）。接口前缀 `/api/v1`，JSON 字段为 camelCase。
+通行证服务地址记作 `{momoko}`（Momoko 系统设置 · 常规的用户端对外地址，例如 `https://user.alsl.xyz`）。接口前缀 `/api/v1`，JSON 字段为 camelCase。
 
 - 成功：`{"code":200,"message":"success","data":{...}}`
 - 失败：HTTP 状态码同 `code`，`{"code":<status>,"message":"PASSPORT_*"}`
@@ -20,27 +22,29 @@
 ### 1.1 授权流程
 
 1. **发起：**`POST /api/v1/auth/client`，无需登录。
-   - 请求：`{client, deviceId, device}`。
-     - `client`：`launcher` 或 `android`，Momoko 内置这两种客户端的显示名（“Momoko 启动器”“学马仕 Android”），其他值返回 400 `PASSPORT_INVALID_ARGUMENT`。
+   - 请求：`{game, deviceId, device, serverId, verifyCode}`。
+     - `game`：客户端所属的游戏（支持客户端启动的游戏 ID）；Momoko 启动器本身为空。不是这样的游戏时返回 400 `PASSPORT_INVALID_ARGUMENT`。
+     - `serverId`：客户端已选好的服务器，须是 `game` 的服务器（`game` 为空时必须为空）；不存在或游戏不支持客户端启动时 400 `PASSPORT_SERVER_NOT_FOUND`。`game` 不为空而它为空时，玩家在授权页选服务器。
+     - `verifyCode`：授权页是否显示 `userCode` 请玩家与客户端上显示的核对；客户端自己打开授权页、不显示代码（浏览器单点授权）时为 false。
      - `deviceId`：客户端首次运行生成并持久保存的随机 ID，同一设备只保留一个会话。
      - `device`：设备名，启动器为 `Momoko 启动器 (Windows)`，APK 为 `学马仕 Android`。
-   - 返回：`{deviceCode, userCode, verificationUrl, interval, expiresIn}`。
+   - 返回：`{deviceCode, userCode, interval, expiresIn}`。
      - `deviceCode`：32 字节随机数的无填充 base64url，只给客户端，用于领取会话。
      - `userCode`：8 个字符，字母表 `BCDFGHJKLMNPQRSTVWXZ`，显示为 `XXXX-XXXX`。
-     - `verificationUrl`：`{momoko}/authorize?code=XXXX-XXXX`。
      - `interval` 为 2（秒），`expiresIn` 为 600（秒）。
    - 同一 IP 发起过于频繁时返回 429 `PASSPORT_TOO_MANY_REQUESTS`。
-2. **打开浏览器：**客户端用系统浏览器打开 `verificationUrl`，并在自己的界面上显示 `userCode`，提示玩家在浏览器里核对并授权。
+2. **打开浏览器：**客户端用它所连的 Momoko 地址拼出授权页 `{momoko}/authorize?code=XXXX-XXXX`，在浏览器打开。`verifyCode` 为 true 的客户端在自己的界面上显示 `userCode`，提示玩家在浏览器里核对并授权；否则只提示在浏览器里授权。
 3. **网页授权（`{momoko}/authorize`）：**
    - 没有登录时先走通行证网页的正常登录，登录后回到授权页。
-   - 授权页显示客户端名称、设备名、`userCode` 和发起时间，提供“授权”和“拒绝”。
-   - 授权：`POST /api/v1/auth/client/approve {userCode}`；拒绝：`POST /api/v1/auth/client/deny {userCode}`。两个接口都需要网页会话的 Bearer。
+   - 授权页（`GET /api/v1/auth/client/pending?userCode=`，返回 `{game, server, device, userCode, verifyCode, choices, createTime, expireTime}`）显示客户端（游戏名，启动器为“Momoko 启动器”）、客户端选好的服务器、设备名与发起时间，`verifyCode` 为 true 时显示 `userCode`，提供“授权”和“拒绝”。
+   - 客户端声明了游戏而没选服务器时，`choices` 为这款游戏里玩家能玩的服务器，玩家选一台（只有一台能启动时默认选中，不能启动的显示“暂时无法启动”、不能选）。
+   - 授权：`POST /api/v1/auth/client/approve {userCode, serverId}`（`serverId` 只在要玩家选服务器时用：须是这款游戏里玩家能用、能启动的服务器，否则 400 `PASSPORT_SERVER_NOT_FOUND`、`PASSPORT_LAUNCH_NO_ACCESS` 或 `PASSPORT_GAME_UNAVAILABLE`）；拒绝：`POST /api/v1/auth/client/deny {userCode}`。两个接口都需要网页会话的 Bearer。
    - `userCode` 不存在、已过期或已处理：404 `PASSPORT_AUTH_NOT_FOUND`。
 4. **领取：**客户端每隔 `interval` 秒调用 `POST /api/v1/auth/client/token {deviceCode}`，无需登录。
 
    | 状态 | message | 客户端处理 |
    | --- | --- | --- |
-   | 200 | — | 返回 `{accessToken, refreshToken, expiresIn}`，为授权的通行证用户建立这台设备的会话（`deviceId`、`device`）；`deviceCode` 作废 |
+   | 200 | — | 返回 `{accessToken, refreshToken, expiresIn, serverId}`，为授权的通行证用户建立这台设备的会话（`deviceId`、`device`）；`serverId` 为客户端选好或玩家选的服务器（启动器本身为空）；`deviceCode` 作废 |
    | 400 | `PASSPORT_AUTH_PENDING` | 还没有授权，继续轮询 |
    | 400 | `PASSPORT_AUTH_SLOW_DOWN` | 轮询过快，间隔加 2 秒后继续 |
    | 400 | `PASSPORT_AUTH_DENIED` | 玩家拒绝，结束 |
@@ -83,8 +87,8 @@
 | 位置 | 应用 ID | 应用密钥 |
 | --- | --- | --- |
 | Momoko | `game_servers.client_app_id` | 加密保存 |
-| 游戏服务器配置（gakumas） | `momoko.app_id` | `momoko.app_secret` |
-| Android APK | `Bootstrap.APP_ID`，打包时写入 | 无 |
+| 游戏服务器配置 | `momoko.app_id` | `momoko.app_secret` |
+| Android APK | 不内置，玩家在授权页选择服务器（第 1.1 节） | 无 |
 | PC 启动器 | 不内置，从第 3 节的列表里取得，由玩家选择服务器 | 无 |
 
 **可启动的条件：**服务器的游戏适配器支持客户端启动、已接入 MGP、已生成应用凭据，并且填写了 SDK 与游戏服务端地址。不满足的服务器对客户端来说不存在。
@@ -93,98 +97,78 @@
 
 ## 3. 查询启动目标（Momoko）
 
-两个接口都需要 Bearer，返回同一种结构 `PassportLaunchApp`：
+两个接口都需要 Bearer，按服务器给出，返回同一种结构 `PassportLaunchServer`：
 
 ```json
 {
-  "appId": "app_…",
   "server": GameServerBrief,
   "endpoints": {"sdk": "https://...", "game": "https://...", "resource": "https://..."},
-  "link": PassportLink | null,
-  "bindable": true,
-  "blockReason": "",
-  "icon": "https://...",
-  "background": "https://..."
+  "account": {"playerId": "…", "displayId": "…", "account": "…", "nickname": "…", "level": 1, "avatarAsset": "…"} | null,
+  "access": "ok",
+  "ready": true,
+  "lastLaunchAt": "2026-12-03T12:00:00Z" | null
 }
 ```
 
 - **endpoints：**服务器的客户端地址。`resource` 为空时客户端使用官方资源。
-- **icon、background：**启动器里的游戏图标和游戏页背景（图片，背景也可以是视频，不限格式）。管理员在 Momoko 服务器的「接入设置 → 客户端」里上传，文件放在 Momoko 配置的对象存储（系统设置 · 储存）里，这里是公开链接；没有上传时为空。换文件后链接随之改变。
-- **link：**当前通行证在这台服务器上生效的绑定；`null` 表示还没有游戏账号。
-- **bindable / blockReason：**没有绑定时，能否绑定或新建。`blockReason` 取值：
-  - `unsupported`：服务器不支持；
-  - `not_visible`：服务器未向该玩家开放；
-  - `cooldown`：解绑冷却中，只能重新绑定原账号。
+- **server.appIcon、server.appBackground：**这台服务器的图标和背景（图片，背景也可以是视频，不限格式），管理员在 Momoko 服务器的「接入设置」里上传，文件放在 Momoko 配置的对象存储（系统设置 · 储存）里，这里是公开链接；没有上传时为空。Momoko 后台、通行证网页和启动器都只用这两个链接，换文件后链接随之改变。
+- **account：**玩家在这台服务器上的游戏账号，由游戏服务器按通行证用户 id 给出；还没进过游戏、不能用或游戏服务器连不上时为 `null`。第一次申请票据登录时游戏服务器自动建号，客户端不需要也不能绑定或新建账号。
+- **access：**通行证能不能用这台服务器：
+  - `ok`：能用（服务器公开，或玩家接受过这台服务器的邀请）；
+  - `no_access`：服务器仅邀请，玩家还没有接受过邀请。客户端引导玩家用浏览器打开通行证的 `{momoko}/invite` 输入邀请码，接受后刷新。
+- **ready：**服务器现在能不能启动；为 false 时客户端只提示“暂时无法启动”，不显示原因。
 
-  可以绑定时 `blockReason` 为空。
+  不让某个玩家玩，是在游戏里封禁：票据照常签发，游戏服务器在登录时拒绝。
+- **lastLaunchAt：**最近一次从客户端申请启动票据的时间。
 
-### `GET /api/v1/launch/apps`
+### `GET /api/v1/launch/servers`
 
-返回 `{"apps": [PassportLaunchApp]}`，供 PC 启动器使用。
+返回 `{"servers": [PassportLaunchServer]}`，供 PC 启动器使用。
 
-- **列出：**可启动、并且满足以下任一条件的服务器：
-  - 玩家在这台服务器上有生效的绑定；
-  - 服务器对玩家可见：公开，或是玩家注册邀请码所属的服务器。
-- **排序：**有绑定的在前，按最近使用倒序；其余按服务器名称排序。
+- **列出：**玩家有权限的服务器（和通行证「我的游戏」一样），游戏要支持客户端启动；服务器没准备好时照样列出，`ready` 为 false。
+- **排序：**玩过的在前，按最近使用倒序；其余按服务器名称排序。
 
-### `GET /api/v1/launch/apps/{appId}`
+### `GET /api/v1/launch/servers/{serverId}`
 
-返回这一个 `PassportLaunchApp`，供单服务器客户端（APK）使用。
+返回这一台的 `PassportLaunchServer`，供单服务器客户端使用。
 
-- 服务器对玩家不可见、也没有绑定时，照常返回，`bindable=false`，`blockReason=not_visible`。
-- 应用 ID 不存在，或对应服务器不可启动：404 `PASSPORT_APP_NOT_FOUND`。
+- 玩家不能用时照常返回，`access` 为 `no_access`。
+- 服务器不存在，或游戏不支持客户端启动：400 `PASSPORT_SERVER_NOT_FOUND`。
 
-## 4. 游戏账号（Momoko）
+## 4. 游戏账号
 
-两个接口都需要 Bearer，都返回 `PassportLink`：
-
-| 接口 | 请求体 | 作用 |
-| --- | --- | --- |
-| `POST /api/v1/launch/apps/{appId}/bind` | `{account, password}` | 把这台服务器上已有的游戏账号绑定到当前通行证 |
-| `POST /api/v1/launch/apps/{appId}/account` | `{}` | 经 MGP `account.create` 新建游戏账号并绑定，绑定方式为 `create` |
-
-- **绑定规则：**与通行证网页的 `POST /api/v1/bind` 相同，账号密码经 MGP 向游戏服务器核对。
-- **前提：**服务器可见、适配器支持、不在解绑冷却期、尚无绑定。
-- **串行：**同一用户与同一服务器的操作串行处理。
-- **错误码：**
-  - `PASSPORT_APP_NOT_FOUND`
-  - `PASSPORT_ALREADY_LINKED`
-  - `PASSPORT_SERVER_NOT_BINDABLE`
-  - `PASSPORT_BIND_UNSUPPORTED`
-  - `PASSPORT_BIND_COOLDOWN`
-  - `PASSPORT_GAME_UNAVAILABLE`
-  - 绑定另有：`PASSPORT_GAME_CREDENTIALS_INVALID`、`PASSPORT_GAME_PLAYER_NOT_FOUND`、`PASSPORT_GAME_ACCOUNT_TAKEN`、`PASSPORT_BIND_TOO_MANY_ATTEMPTS`
+没有「绑定已有账号」「新建账号」接口。游戏账号归游戏服务器管：通行证用户第一次用启动票据登录时，游戏服务器按票据里的通行证用户 id 新建账号并记住这个 id，之后每次登录都是这个账号；玩家不能用了，账号和数据也保留，再能用时还是这个账号。
 
 ## 5. 启动票据（Momoko 签发）
 
-`POST /api/v1/launch/apps/{appId}/ticket`，请求体为 `{}`，需要 Bearer。
+`POST /api/v1/launch/servers/{serverId}/ticket`，请求体为 `{}`，需要 Bearer。
 
-- **返回：**`{ticket, expiresIn, playerId, displayId}`，`expiresIn` 为 120。签发成功后更新绑定的最近使用时间。
+- **返回：**`{ticket, expiresIn}`，`expiresIn` 为 120。签发成功后记一次启动。票据里没有游戏账号，签发时还不知道（第一次登录时游戏服务器才建号）。
 - **错误：**
 
   | 状态 | 错误码 | 原因 |
   | --- | --- | --- |
-  | 404 | `PASSPORT_APP_NOT_FOUND` | 应用 ID 不存在或服务器不可启动 |
-  | 409 | `PASSPORT_GAME_ACCOUNT_REQUIRED` | 没有生效的绑定 |
-  | 502 | `PASSPORT_GAME_UNAVAILABLE` | MGP 不可用 |
+  | 400 | `PASSPORT_SERVER_NOT_FOUND` | 服务器不存在或游戏不支持客户端启动 |
+  | 400 | `PASSPORT_LAUNCH_NO_ACCESS` | 这台服务器要接受邀请才能玩 |
+  | 400 | `PASSPORT_GAME_UNAVAILABLE` | 服务器暂时无法启动（没准备好或应用密钥不可用） |
 
 票据格式：
 
 ```
-ticket  = "lt1." + b64url(payload) + "." + b64url(HMAC-SHA256(key, "momoko-launch-ticket.v1." + b64url(payload)))
-payload = {"aid":<appId>,"sid":<服务器 id>,"pid":"<十进制游戏账号 id>","uid":<通行证用户 id>,"jti":<16 字节随机数的 b64url>,"iat":<Unix 秒>,"exp":<iat+120>}
+ticket  = "lt2." + b64url(payload) + "." + b64url(HMAC-SHA256(key, "momoko-launch-ticket.v2." + b64url(payload)))
+payload = {"aid":<appId>,"sid":<服务器 id>,"uid":<通行证用户 id>,"jti":<16 字节随机数的 b64url>,"iat":<Unix 秒>,"exp":<iat+120>}
 ```
 
 - `b64url` 为无填充的 base64url。
 - payload 为紧凑 JSON，字段按上面的顺序排列。
-- `aid`、`sid`、`pid`、`uid`、`jti` 都是字符串，`iat`、`exp` 是整数。
+- `aid`、`sid`、`uid`、`jti` 都是字符串，`iat`、`exp` 是整数。
 - `key` 为该服务器应用密钥字符串的 UTF-8 字节。MGP 密钥只用于 MGP 管理通道和客户端日志凭证，不参与启动票据。
 
 ## 6. 票据登录（游戏服务器 SDK）
 
-`POST /passport/ticket-login`，请求体为 `{"ticket":"lt1...."}`。
+`POST /passport/ticket-login`，请求体为 `{"ticket":"lt2...."}`。
 
-游戏服务器必须同时配置应用 ID（`momoko.app_id`）和应用密钥（`momoko.app_secret`），否则返回 503 `TICKET_LOGIN_DISABLED`。
+游戏服务器配置应用 ID（`momoko.app_id`）和应用密钥（`momoko.app_secret`），缺任一项不能启动。
 
 **校验顺序：**
 
@@ -193,31 +177,29 @@ payload = {"aid":<appId>,"sid":<服务器 id>,"pid":"<十进制游戏账号 id>"
 3. HMAC 用本服 `momoko.app_secret` 计算，常量时间比较。
 4. 时间：`iat ≤ now+60`，`exp > now`，`exp − iat ≤ 300`。
 5. `jti` 只能用一次，内存记录保留到 `exp`。
-6. `pid` 为大于 0 的十进制账号 ID。
 
-通过后与其他登录方式走同一个开会话流程，返回：
+通过后找到票据里通行证用户 `uid` 的账号（第一次登录时新建），签发游戏会话，返回内容按游戏：
 
-```json
-{"idToken","platformToken","refreshToken","userId","expiresIn","playerId","publicUserId"}
-```
+| 游戏 | 返回 |
+| --- | --- |
+| gakumas | `{"idToken","platformToken","refreshToken","userId","expiresIn","playerId","publicUserId"}`，与其他登录方式走同一个开会话流程 |
+| azurpromilia | `{"openId","token","playerId","expiresIn"}`，`token` 为游戏令牌（网关登录校验 openId 与它） |
 
 | 状态 | message | 含义 |
 | --- | --- | --- |
 | 400 | `invalid request` | 请求体无效 |
 | 401 | `INVALID_TICKET` | 格式、签名、时间或 `aid` 不符，或票据已用过 |
-| 404 | `PLAYER_NOT_FOUND` | 账号不存在 |
-| 403 | `account banned` | 账号封禁中 |
-| 503 | `TICKET_LOGIN_DISABLED` | 本服未配置应用 ID 或应用密钥 |
+| 403 | `account banned` | 账号封禁中（gakumas） |
 
-后续刷新照旧使用 `/securetoken/v1/token`。
+gakumas 后续刷新照旧使用 `/securetoken/v1/token`。
 
 ## 7. 游戏内账号引继
 
-游戏内原有的“数据引继”（Bandai Namco ID 连携）在本系统里表示“游戏账号已绑定 Momoko 通行证”。绑定关系只以 Momoko 为准，游戏内不输入任何账号密码，也不在游戏内切换账号。
+游戏内原有的“数据引继”（Bandai Namco ID 连携）在本系统里表示“这个游戏账号属于 Momoko 通行证用户”。游戏内不输入任何账号密码，也不在游戏内切换账号。
 
-- **连携状态：**票据登录成功时，游戏服务器把这个游戏账号的 Bandai Namco ID 连携记录写为票据中的通行证用户 `uid`。如果有别的游戏账号持有同一个 `uid`，它的连携记录同时移除。游戏内因此显示为“已连携”。
-- **连携页（`/bnid/login.html`，正式构建）：**说明游戏账号的绑定由 Momoko 通行证管理，提供打开通行证账号页 `{momoko}/account` 的按钮和返回按钮。返回按钮回到客户端的 `backto`。这个页面不签发引继码。
-- **游戏内解除连携、引继码迁移：**正式构建一律拒绝。解除或更换绑定在通行证账号页操作，更换账号用启动器或 APK 的退出登录。
+- **连携状态：**通行证用户第一次票据登录时，游戏服务器新建的账号带着 `uid` 为主体的 Bandai Namco ID 连携（gakumas；azurpromilia 记在账号的 `passport_uid`），之后不变。游戏内因此显示为“已连携”。
+- **连携页（`/bnid/login.html`，正式构建）：**说明游戏账号由 Momoko 通行证管理，提供打开通行证账号页 `{momoko}/account` 的按钮和返回按钮。返回按钮回到客户端的 `backto`。这个页面不签发引继码。
+- **游戏内解除连携、引继码迁移：**正式构建一律拒绝。换一个通行证用启动器或 APK 的退出登录。
 
 ## 8. 开发构建：游戏账号密码直接登录
 
@@ -229,7 +211,7 @@ gakumas 开发构建的入口：
 - `POST /account/login`
 - `/bnid/login.html`：开发构建中是用 SDK 账号密码签发引继码的表单，替换第 7 节的正式页面
 
-Momoko 绑定已有账号时经 MGP 核对游戏账号密码，这条路径不属于直接登录，正式构建保留。
+azurpromilia 开发构建（`go build -tags dev`）提供 PC SDK 弹窗的邮箱注册、账号密码登录（`/passport/client/user/*`、`/player/client/channel/login`）；正式构建这些路径回“僅支援 Momoko 通行證登入”。
 
 PC 启动器开发版的“账号密码（测试）”登录方式调用 `POST /account/login`，只能用于开发构建的游戏服务器。用户版启动器和 APK 没有这个入口。
 
@@ -243,14 +225,17 @@ PC 启动器开发版的“账号密码（测试）”登录方式调用 `POST /
 
 ### PC 启动器
 
-1. 调用 `GET /launch/apps`，左侧列出所有启动目标，玩家选择一个。
-2. 选中目标没有游戏账号时，玩家选择绑定已有账号（`/launch/apps/{appId}/bind`）或新建（`/launch/apps/{appId}/account`）。
-3. 开始游戏：调用 `/launch/apps/{appId}/ticket`，再调用 `POST {endpoints.sdk}/passport/ticket-login`。
+1. 调用 `GET /launch/servers`，左侧列出所有服务器，玩家选择一台。
+2. 没有能用的服务器，或选中目标 `access` 不是 `ok` 时，提供「输入邀请码」，用浏览器打开 `{momoko}/invite`。
+3. 每个游戏的启动组件：用访问令牌取这台服务器所属游戏现在的 Windows Hook 包（`/launch/servers/{serverId}/hooks/windows`，见 Momoko 的 docs/client-hook.md），解密后照它启动游戏。
+4. 启动器登录的游戏：开始游戏时调用 `/launch/servers/{serverId}/ticket`，再调用 `POST {endpoints.sdk}/passport/ticket-login`，回包原样交给启动组件，启动器不解读。
+5. 游戏内登录的游戏：开始游戏时不取票据。游戏请求登录时，启动器照官方 SDK 跳到浏览器单点授权：按第 1.1 节另发起一次授权（`game` 为这个游戏，`serverId` 为启动器里选的服务器，`verifyCode=false`：授权页由启动器直接打开，不显示、不核对 `userCode`；设备 ID `<设备 ID>-<游戏>`，与启动器自己的会话分开）。授权得到的会话按 Momoko 地址与游戏保存刷新令牌，之后在有效期内直接刷新使用，不再打开浏览器，刷新被拒（401）时才重新授权；启动器退出通行证登录时一并删除。用这个会话调用 `/launch/servers/{serverId}/ticket`，再调用 `POST {endpoints.sdk}/passport/ticket-login`，回包交给游戏。
+6. 游戏要打开 Momoko 的页面（如付款页，游戏服务端下单时 Momoko 回的 `payUrl`）时由启动器打开，只打开与通行证同源的地址；付款在 Momoko 通行证网页完成，不经启动器的通行证会话。
 
 ### Android APK
 
-APK 内置 `APP_ID`、`SDK`、`MOMOKO` 三个值，SDK 地址还写在原生 Hook 里。
+APK 只内置 Momoko 地址与游戏 `gakumas`，不写死游戏服务器。
 
-1. 调用 `GET /launch/apps/{APP_ID}`。返回的 `endpoints.sdk` 必须等于内置的 SDK 地址；不一致说明应用 ID 与客户端打包配置不符，直接报错，不进入游戏。
-2. 没有游戏账号时，在客户端界面里绑定或新建，接口同 PC 启动器。
-3. 开始游戏：调用 `/launch/apps/{APP_ID}/ticket`，再调用 `POST {SDK}/passport/ticket-login`。
+1. 授权：按第 1.1 节发起授权（`game=gakumas`、`serverId` 为空、`verifyCode=true`），玩家在授权页选服务器；领取到的 `serverId` 与通行证登录一起保存，登录有效期内每次启动直接使用。
+2. 调用 `GET /launch/servers/{serverId}`：`access` 不是 `ok` 时提示可在通行证首页输入邀请码或切换通行证另选服务器；`ready` 为 false 时提示暂时无法启动。`endpoints` 的 SDK、游戏服务端与资源服务器地址随登录保存，并绑定到本进程（Hook 用它们改写 SDK、游戏 API 与资源请求）；一个进程只绑定一台服务器。
+3. 开始游戏：调用 `/launch/servers/{serverId}/ticket`，再调用 `POST {endpoints.sdk}/passport/ticket-login`。

@@ -63,20 +63,18 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="games\**;dist\**;ui\**;bin\**;obj\**" />
-    <None Remove="games\**;dist\**" />
+    <Compile Remove="dist\**;ui\**;bin\**;obj\**" />
+    <None Remove="dist\**" />
     <!-- Only the WebView2 loader is used; the COM interfaces are declared in src/Host/WebView2.cs. -->
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" ExcludeAssets="all" PrivateAssets="all" GeneratePathProperty="true" />
   </ItemGroup>
 
-  <!-- Everything the launcher needs at run time is inside the executable:
-       the page (ui/), the gakumas version.dll hook and the license notices.
-       HostWindow serves ui/ to WebView2 from these resources; game icons and
-       backgrounds come from the Momoko launcher settings. -->
+  <!-- The page (ui/) and the license notices are inside the executable;
+       HostWindow serves ui/ to WebView2 from these resources. Game icons and
+       backgrounds come from Momoko, and so does each game's Hook package. -->
   <ItemGroup>
     <EmbeddedResource Include="ui\*.*" LogicalName="ui/%(Filename)%(Extension)" />
     <EmbeddedResource Include="THIRD_PARTY.md" LogicalName="ui/THIRD_PARTY.md" />
-    <EmbeddedResource Include="games\gakumas\native\bin\version.dll" LogicalName="games/gakumas/version.dll" />
   </ItemGroup>
   <ItemGroup Condition="'$(Edition)'=='Dev'">
     <EmbeddedResource Include="ui\dev\*.*" LogicalName="ui/dev/%(Filename)%(Extension)" />
@@ -95,13 +93,4 @@
     </ItemGroup>
   </Target>
 
-  <!-- The gakumas version.dll hook is C++; rebuilt when its sources change.
-       Needs the MSVC x64 environment (vcvars64 / setup_x64) or SkipNativeBuild=true. -->
-  <Target Name="BuildGakumasHook" BeforeTargets="PrepareForBuild" Condition="'$(SkipNativeBuild)'!='true'"
-          Inputs="@(GakumasHookSource)" Outputs="games\gakumas\native\bin\version.dll">
-    <Exec Command="&quot;$(MSBuildProjectDirectory)\games\gakumas\native\build.cmd&quot;" WorkingDirectory="$(MSBuildProjectDirectory)\games\gakumas\native" />
-  </Target>
-  <ItemGroup>
-    <GakumasHookSource Include="games\gakumas\native\src\**\*;games\gakumas\native\include\**\*;games\gakumas\native\version.def;games\gakumas\native\build.cmd" />
-  </ItemGroup>
 </Project>

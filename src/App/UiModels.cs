@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Momoko.Launcher.App;
 
 // Messages the host posts to ui/app.js. One "state" message carries the whole
@@ -40,11 +42,13 @@ internal sealed record UiAccount(string Name,string Username,string Initial,stri
 // Code: the user code of a browser authorization in progress.
 internal sealed record UiLogin(bool Busy,string? Code,string? Error);
 
-// FreeResolution: the game's free window resizing switch, null when the game
-// has none.
 // Title is the game name Momoko reports for the server (game id when unknown).
 // Icon and Background are the cached files of the links Momoko hands out
 // (https://media.momoko.example/...), empty until downloaded or when not set.
+// Access: ok, no_access (invite-only, no accepted invite) or unavailable.
+// Status: idle, launching, running, cleaning, or busy (another server of the
+// same game runs). Hook: the game's Hook package; Setup: what its game.json
+// describes, null until the package is ready.
 internal sealed record UiServer(
     string Id,
     string Name,
@@ -56,31 +60,45 @@ internal sealed record UiServer(
     string? State,
     int Online,
     UiPlayer? Player,
-    bool Bindable,
-    string BlockReason,
+    string Access,
     string Status,
-    UiExecutable Executable,
-    UiLocalization? Localization,
-    bool? FreeResolution,
+    UiHook Hook,
+    UiSetup? Setup,
     UiEndpoints? Endpoints,
     UiDeveloperServer? Developer);
 
-// The passport's game account on a server (Momoko link). Method is the
-// binding method id (password, code, create, admin, request); LinkedAt a
-// local date, LastSeen a local time, empty when unknown.
-internal sealed record UiPlayer(string Id,string DisplayId,string Nickname,string Account,int Level,string Method,string LinkedAt,string LastSeen);
+// The passport user's account on a server, as the game reports it (created
+// on the first ticket login). LastLaunch is a local time, empty when unknown.
+internal sealed record UiPlayer(string Id,string DisplayId,string Nickname,string Account,int Level,string LastLaunch);
+
+// State: loading, ready, unsupported (no Windows Hook package), outdated (the
+// package needs a newer launcher), behind (the package does not support this
+// launcher yet), locked (no server of the game can be played) or failed.
+// Message: what to tell the player, null when ready or loading.
+internal sealed record UiHook(string State,string? Message);
+
+// Login: launcher (the launcher signs in before starting), gamePassport (the
+// game signs in on its login screen through the launcher) or game (developer
+// build test password: the game's own SDK panel, no passport).
+// CleansGameFolder: files put into the game folder are removed after exit.
+internal sealed record UiSetup(string Login,bool CleansGameFolder,UiExecutable Executable,UiSetting[] Settings);
 
 internal sealed record UiExecutable(string Path,bool Valid,string Name);
 
-internal sealed record UiLocalization(bool Enabled,UiPackage? Package);
-
-internal sealed record UiPackage(string Name,string Version,int Files,string ImportedAt);
+// A settings item from game.json. Value: true/false for a toggle, a string for
+// a text item, null for an import. Hint: the item's hint, or for an import
+// what is imported. Disabled: why a toggle cannot be turned on now.
+internal sealed record UiSetting(string Id,string Type,string Section,string Label,string? Hint,bool Developer,JsonElement? Value,
+    string? Button,string? Disabled);
 
 internal sealed record UiEndpoints(string Sdk,string Game,string Resource,string MomokoSdk,string MomokoGame,string MomokoResource);
 
-internal sealed record UiDeveloperServer(string LoginMethod,string Account,bool PasswordSaved);
+// UsedEndpoints: the server origins the game uses ("sdk", "game", "resource"),
+// the only ones the developer build shows and overrides. Hook: the local Hook
+// package used instead of Momoko's, empty for Momoko's.
+internal sealed record UiDeveloperServer(string LoginMethod,string Account,bool PasswordSaved,string[] UsedEndpoints,string Hook,string HookVersion);
 
-internal sealed record UiDeveloper(string Momoko,string ConfigMomoko,bool ClientConsole,string Font,string Arguments,string Status,string Pid);
+internal sealed record UiDeveloper(string Momoko,string ConfigMomoko,string Arguments,string Status,string Pid);
 
 internal sealed record UiLog(string Type,string Time,string Level,string Text);
 

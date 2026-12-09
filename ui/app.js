@@ -23,7 +23,7 @@
   const attr = (name, on) => (on ? ` ${name}` : '');
 
   // Developer build hooks (dev/dev.js). Each list holds functions returning HTML.
-  const ext = { stage: [], panel: [], general: [], game: [], mounted: [], messages: [], actions: {}, changes: {}, submits: {}, wide: false, badge: '', foot: '' };
+  const ext = { stage: [], panel: [], general: [], game: [], login: [], mounted: [], messages: [], actions: {}, changes: {}, submits: {}, wide: false, badge: '', foot: '' };
 
   let state = null;
   const ui = { settings: null, dialog: null, pending: null, view: '', licenses: null };
@@ -94,11 +94,10 @@
       default: return ['', '状态未知'];
     }
   };
-  const blockText = (reason) => ({
-    unsupported: '这台服务器不支持从启动器绑定或新建游戏账号。',
-    not_visible: '这台服务器没有向你的通行证开放。',
-    cooldown: '刚解绑过这台服务器的游戏账号，冷却期内只能重新绑定原来的账号。'
-  }[reason] || '暂时不能在这台服务器上绑定游戏账号。');
+  // Why the passport cannot use a server (access other than ok).
+  const accessText = (access) => ({
+    no_access: '这台服务器要接受邀请才能玩。在通行证网页输入邀请码后回来刷新。'
+  }[access] || '这台服务器暂时无法启动，请稍后再试。');
   const avatar = (account, large) => {
     const cls = large ? 'avatar large' : 'avatar';
     if (account && account.avatar) return `<span class="${cls}"><img src="${esc(account.avatar)}" alt=""></span>`;
@@ -107,6 +106,7 @@
   const sw = (id, checked, disabled, data) =>
     `<span class="switch"><input id="${id}" type="checkbox" role="switch"${attr('checked', checked)}${attr('disabled', disabled)} ${data}><span class="track" aria-hidden="true"></span></span>`;
   const section = (title, body, dev) => `<section class="section"><h3${dev ? ' class="dev"' : ''}>${esc(title)}</h3>${body}</section>`;
+  const divider = '<span class="divider" aria-hidden="true"></span>';
   // A newer launcher release on GitHub (user build only), or null.
   const newer = () => (state.update && state.update.latest ? state.update : null);
 
@@ -151,7 +151,8 @@
         <button type="button" class="primary" data-send="auth.start"${attr('disabled', busy)}>${busy ? '<span class="spinner" aria-hidden="true"></span>正在打开浏览器' : `${icons.shield}登录通行证`}</button>
         ${error}
       </div>
-      <div class="links"><button type="button" class="link" data-send="open.register">注册通行证</button><span aria-hidden="true">·</span><button type="button" class="link" data-send="open.forgot">忘记密码</button></div></div>`;
+      <div class="links"><button type="button" class="link" data-send="open.register">注册通行证</button><span aria-hidden="true">·</span><button type="button" class="link" data-send="open.forgot">忘记密码</button></div>
+      ${ext.login.map((fn) => fn(state)).join('')}</div>`;
   }
 
   // ---------- game page ----------
@@ -170,11 +171,9 @@
   // A server is always named with its game: "game (server)".
   const fullName = (server) => `${server.title} (${server.name})`;
 
-  // Game icon uploaded for the server in Momoko; without one the rail shows
-  // the game name's first letter.
-  const gameIcon = (item) => (item.icon
-    ? `<img src="${esc(item.icon)}" alt="">`
-    : `<span class="initial">${esc((item.title || item.game || '?').charAt(0).toUpperCase())}</span>`);
+  // Icon uploaded for the server in Momoko (the only source, same as the admin
+  // and the passport); without one an empty tile.
+  const gameIcon = (item) => (item.icon ? `<img src="${esc(item.icon)}" alt="">` : '<span class="blank"></span>');
 
   function railView(server) {
     // The selected server: an accent bar beside its icon (no frame on the icon).
@@ -200,8 +199,8 @@
       return `<div class="heading"><span class="wordmark">MOMOKO</span><h1>还没有可启动的游戏</h1></div>
         <div class="actions"><div class="card row"><span class="beacon warn" aria-hidden="true"></span><span class="stack">
           <span class="title">通行证下没有可启动的服务器</span>
-          <span class="body">服务器向你的通行证开放后会出现在左侧。也可以先在通行证网页里绑定游戏账号。</span></span></div>
-          <div class="cta-row"><button type="button" class="btn" data-send="open.account">打开通行证</button><button type="button" class="btn accent" data-send="server.refresh">刷新</button></div></div>`;
+          <span class="body">公开的服务器和你拿到邀请的服务器会出现在左侧。有邀请码的话，在通行证网页里输入。</span></span></div>
+          <div class="cta-row"><button type="button" class="btn" data-send="open.invite">输入邀请码</button><button type="button" class="btn accent" data-send="server.refresh">刷新</button></div></div>`;
     }
     const [tone, label] = serverState(server);
     // Several servers can run the same game: the heading always names the server.
@@ -209,29 +208,49 @@
       <span class="server"><span class="dot ${tone}" aria-hidden="true"></span>${esc(label)}</span></div>`;
     const status = server.status;
     const player = server.player;
-    // Developer build: the test password login reaches the SDK without a Momoko link.
-    const canLaunch = !!player || !!(server.developer && server.developer.loginMethod === 'password');
+    const hook = server.hook || {};
+    // What the game's Hook package (game.json) describes; null until it is ready.
+    const setup = server.setup;
+    // Developer build: the test password login reaches the SDK (or the game's own SDK panel) without the passport.
+    const devPassword = !!(server.developer && server.developer.loginMethod === 'password');
+    const canLaunch = server.access === 'ok' || devPassword;
+    const cleans = !!(setup && setup.cleansGameFolder);
     let card = '';
     if (status === 'running') {
+      // 游戏内通行证登录经启动器完成，游戏运行期间启动器需要保持运行。
+      const passport = setup && setup.login === 'gamePassport'
+        ? '在游戏的登录界面登录，在浏览器中授权后回到游戏即可进入。' : '';
+      // Only a game that puts files into its folder has anything to clean up after exit.
+      const exit = cleans
+        ? '退出游戏后会自动清理本次登录留下的文件，存档和资源缓存不受影响。这时退出启动器会先最小化，清理完成后自动退出。'
+        : '游戏运行期间退出启动器会先最小化，游戏退出后自动退出。';
       card = `<div class="card row" role="status"><span class="beacon" aria-hidden="true"></span><span class="stack"><span class="title">游戏运行中</span>
-        <span class="body">退出游戏后会自动清理本次登录留下的文件，存档和资源缓存不受影响。这时退出启动器会先最小化，清理完成后自动退出。</span></span></div>`;
+        <span class="body">${passport}${exit}</span></span></div>`;
     } else if (status === 'cleaning') {
-      card = `<div class="card row" role="status"><span class="beacon warn" aria-hidden="true"></span><span class="stack"><span class="title">正在清理</span>
-        <span class="body">游戏已退出，正在删除本次登录留下的文件。</span></span></div>`;
+      card = `<div class="card row" role="status"><span class="beacon warn" aria-hidden="true"></span><span class="stack"><span class="title">${cleans ? '正在清理' : '正在结束'}</span>
+        <span class="body">${cleans ? '游戏已退出，正在删除本次登录留下的文件。' : '游戏已退出，正在结束本次启动。'}</span></span></div>`;
     } else if (status === 'busy') {
       card = `<div class="card row" role="status"><span class="beacon warn" aria-hidden="true"></span><span class="stack"><span class="title">另一台服务器正在运行</span>
         <span class="body">同一个游戏一次只能运行一份，请先退出正在运行的游戏。</span></span></div>`;
-    } else if (!player) {
-      const canBind = server.bindable || server.blockReason === 'cooldown';
-      const buttons = canBind
-        ? `<div class="buttons"><button type="button" class="btn" data-action="ui.bind" data-id="${esc(server.id)}">绑定已有账号</button>${server.bindable
-          ? `<button type="button" class="btn accent" data-action="ui.create" data-id="${esc(server.id)}">新建账号</button>` : ''}</div>`
-        : '';
-      card = `<div class="card"><span class="stack"><span class="title">还没有游戏账号</span>
-        <span class="body">${server.bindable ? '在这台服务器上绑定已有的游戏账号，或者新建一个。账号会归属当前通行证。' : esc(blockText(server.blockReason))}</span></span>${buttons}</div>`;
-    } else if (!server.executable.valid && canLaunch) {
+    } else if (!canLaunch) {
+      const buttons = server.access === 'no_access'
+        ? '<div class="buttons"><button type="button" class="btn accent" data-send="open.invite">输入邀请码</button></div>' : '';
+      card = `<div class="card"><span class="stack"><span class="title">${server.access === 'no_access' ? '要接受邀请才能玩' : '暂时无法启动'}</span>
+        <span class="body">${esc(accessText(server.access))}</span></span>${buttons}</div>`;
+    } else if (hook.state === 'loading') {
+      card = '<div class="card row" role="status"><span class="spinner" aria-hidden="true"></span><span class="stack"><span class="title">正在准备</span><span class="body">正在准备这个游戏的启动组件…</span></span></div>';
+    } else if (hook.state !== 'ready') {
+      let buttons = '';
+      if (hook.state === 'failed') buttons = `<div class="buttons"><button type="button" class="btn accent" data-send="hook.retry" data-game="${esc(server.game)}">重试</button></div>`;
+      else if (hook.state === 'outdated' && newer()) buttons = '<div class="buttons"><button type="button" class="btn accent" data-action="ui.update">更新启动器</button></div>';
+      const title = { unsupported: '暂不支持', outdated: '需要更新启动器', behind: '还没适配', locked: '要接受邀请才能玩' }[hook.state] || '无法准备启动';
+      card = `<div class="card"><span class="stack"><span class="title">${title}</span><span class="body">${esc(hook.message || '')}</span></span>${buttons}</div>`;
+    } else if (!setup.executable.valid) {
       card = `<div class="card row"><span class="beacon warn" aria-hidden="true"></span><span class="stack"><span class="title">没有找到游戏程序</span>
-        <span class="body">请选择 ${esc(server.executable.name)} 的位置。</span></span></div>`;
+        <span class="body">请选择 ${esc(setup.executable.name)} 的位置。</span></span></div>`;
+    } else if (!player && !devPassword) {
+      card = `<div class="card row"><span class="beacon" aria-hidden="true"></span><span class="stack"><span class="title">第一次进入这台服务器</span>
+        <span class="body">开始游戏时会自动为你的通行证建好游戏账号。</span></span></div>`;
     }
     const pill = player && (status === 'idle' || status === 'launching')
       ? `<button type="button" class="pill" data-action="ui.player" data-id="${esc(server.id)}" aria-label="游戏账号信息"><span class="dot ok" aria-hidden="true"></span><span>玩家 ${esc(player.displayId || player.id)}${player.nickname ? ' · ' + esc(player.nickname) : ''}</span></button>` : '';
@@ -240,8 +259,8 @@
     else if (status === 'running') cta = '<button type="button" class="cta quiet" disabled>运行中</button>';
     else if (status === 'cleaning') cta = '<button type="button" class="cta quiet" disabled><span class="spinner" aria-hidden="true"></span>正在清理</button>';
     else if (status === 'busy') cta = '<button type="button" class="cta quiet small-text" disabled>运行中</button>';
-    else if (!canLaunch) cta = `<button type="button" class="cta quiet" disabled>${icons.play}开始游戏</button>`;
-    else if (!server.executable.valid) cta = `<button type="button" class="cta small-text" data-send="game.browse" data-game="${esc(server.game)}">${icons.folder}选择游戏程序</button>`;
+    else if (!canLaunch || hook.state !== 'ready') cta = `<button type="button" class="cta quiet" disabled>${icons.play}开始游戏</button>`;
+    else if (!setup.executable.valid) cta = `<button type="button" class="cta small-text" data-send="game.browse" data-game="${esc(server.game)}">${icons.folder}选择游戏程序</button>`;
     else cta = `<button type="button" class="cta" data-send="server.launch" data-id="${esc(server.id)}">${icons.play}开始游戏</button>`;
     const extra = ext.stage.map((fn) => fn(server, state)).join('');
     const panel = ext.panel.map((fn) => fn(server, state)).join('');
@@ -294,28 +313,49 @@
       <small>${esc(detail)}</small></span>${button}</div></div>`;
   }
 
+  // One row of a game setting from the Hook package's game.json.
+  function settingRow(server, item, running) {
+    const id = `set-${esc(server.game)}-${esc(item.id)}`;
+    const data = `data-game="${esc(server.game)}" data-item="${esc(item.id)}"`;
+    if (item.type === 'toggle') {
+      // A toggle that needs an import first can still be turned off.
+      const blocked = !!item.disabled && item.value !== true;
+      const hint = blocked ? item.disabled : item.hint;
+      return `<label class="item" for="${id}"><span class="label"><span>${esc(item.label)}</span>${hint ? `<small>${esc(hint)}</small>` : ''}</span>
+        ${sw(id, item.value === true, running || blocked, `data-change="game.setting" ${data}`)}</label>`;
+    }
+    if (item.type === 'text') {
+      return `<div class="item input-row"><label for="${id}">${esc(item.label)}</label>
+        <input id="${id}" class="field" spellcheck="false" value="${esc(item.value)}"${attr('disabled', running)} data-change="game.setting" data-key="value" ${data}></div>`;
+    }
+    return `<div class="item"><span class="label"><span>${esc(item.label)}</span>${item.hint ? `<small>${esc(item.hint)}</small>` : ''}</span>
+      <button type="button" class="btn" data-send="game.import" ${data}${attr('disabled', running)}>${esc(item.button)}</button></div>`;
+  }
+
   function gameSections(server) {
-    const exe = server.executable;
+    const setup = server.setup;
+    if (!setup) {
+      const hook = server.hook || {};
+      const text = hook.state === 'loading' ? '正在准备这个游戏的启动组件…' : (hook.message || '这个游戏暂时不能设置。');
+      return [section('游戏', `<div class="group"><div class="item"><span class="label"><span>${esc(text)}</span></span></div></div>`)]
+        .concat(ext.game.map((fn) => fn(server, state)));
+    }
+    const exe = setup.executable;
+    const running = server.status !== 'idle';
     const list = [
       section('游戏', `<div class="group"><div class="item"><span class="label"><span>游戏程序</span>
           <small class="mono" title="${esc(exe.path)}">${esc(exe.path)}</small>${exe.valid ? '' : `<small class="bad">找不到有效的 ${esc(exe.name)}，请重新选择。</small>`}</span>
           <button type="button" class="btn" data-send="game.browse" data-game="${esc(server.game)}">更改</button></div></div>`)
     ];
-    if (server.freeResolution != null) {
-      const id = 'res-' + esc(server.game);
-      list.push(section('窗口', `<div class="group"><label class="item" for="${id}"><span class="label"><span>自由分辨率</span>
-          <small>拖动边框或最大化来调整游戏窗口，保持游戏的竖屏 / 横屏比例范围。启动游戏时生效</small></span>
-          ${sw(id, server.freeResolution, server.status !== 'idle', `data-change="game.freeResolution" data-game="${esc(server.game)}"`)}</label></div>`));
+    // Items grouped by section, in the order game.json lists them; a section of developer items only is marked.
+    const groups = new Map();
+    for (const item of setup.settings) {
+      if (!groups.has(item.section)) groups.set(item.section, []);
+      groups.get(item.section).push(item);
     }
-    const loc = server.localization;
-    if (loc) {
-      const pkg = loc.package;
-      const running = server.status !== 'idle';
-      list.push(section('汉化', `<div class="group"><label class="item" for="loc-${esc(server.game)}"><span class="label"><span>启用汉化</span>${pkg ? '' : '<small>先导入汉化包</small>'}</span>
-          ${sw('loc-' + esc(server.game), loc.enabled, !pkg || running, `data-change="game.localization" data-game="${esc(server.game)}"`)}</label>
-          <span class="divider" aria-hidden="true"></span>
-          <div class="item"><span class="label"><span>汉化包</span><small>${pkg ? `${esc(pkg.name)} · ${esc(pkg.version)} · ${pkg.files} 个文件 · ${esc(pkg.importedAt)} 导入` : '还没有导入'}</small></span>
-          <button type="button" class="btn" data-send="game.importLocalization" data-game="${esc(server.game)}"${attr('disabled', running)}>导入新包</button></div></div>`));
+    for (const [title, items] of groups) {
+      list.push(section(title, `<div class="group">${items.map((item) => settingRow(server, item, running)).join(divider)}</div>`,
+        items.every((item) => item.developer)));
     }
     return list.concat(ext.game.map((fn) => fn(server, state)));
   }
@@ -342,10 +382,6 @@
   }
 
   // ---------- dialogs ----------
-  // Binding methods as the Momoko passport names them.
-  const bindMethods = {
-    password: '游戏账号密码校验', code: '游戏内绑定码', create: '通行证新建的游戏账号', admin: '管理员替你绑定', request: '申请后管理员通过'
-  };
   const fact = (label, value, hint) => `<div class="fact"><span>${esc(label)}</span><b>${esc(value)}${hint ? `<small>${esc(hint)}</small>` : ''}</b></div>`;
 
   // Passport card: opened from the account avatar in the rail.
@@ -369,9 +405,7 @@
       fact('游戏内 ID', player.displayId || player.id),
       player.level > 0 ? fact('等级', `Lv ${player.level}`) : '',
       player.account ? fact('登录账号', player.account) : '',
-      player.method ? fact('绑定方式', bindMethods[player.method] || player.method) : '',
-      player.linkedAt ? fact('绑定时间', player.linkedAt) : '',
-      fact('最近使用', player.lastSeen || '还没有使用过')
+      fact('最近启动', player.lastLaunch || '还没有从启动器启动过')
     ].join('');
     return `<div class="who"><span class="game-icon">${gameIcon(server)}</span>
         <span class="label"><span id="dialog-title">${esc(player.nickname || '游戏账号')}</span><small>${esc(fullName(server))}</small></span></div>
@@ -389,22 +423,6 @@
     const card = (cls, body) => `<div class="scrim" data-dismiss><div class="sheet card-pop ${cls}${entering()}" role="dialog" aria-modal="true" aria-labelledby="dialog-title">${body}</div></div>`;
     if (dialog.kind === 'account') return card('account', accountCard());
     if (dialog.kind === 'player' && server && server.player) return card('player', playerCard(server));
-    if (dialog.kind === 'bind' && server) {
-      return wrap(`<h2 id="dialog-title">绑定已有游戏账号</h2>
-        <p>输入 ${esc(fullName(server))} 上的游戏账号和密码。绑定后这个游戏账号归属当前通行证。</p>
-        <form class="form" data-submit="bind" autocomplete="off">
-          <input id="bind-account" class="field" data-keep placeholder="游戏账号" aria-label="游戏账号" spellcheck="false"${attr('disabled', pending)}>
-          <input id="bind-password" class="field" data-keep type="password" placeholder="游戏密码" aria-label="游戏密码"${attr('disabled', pending)}>
-          <div class="row-buttons"><button type="button" class="btn" data-action="ui.close">取消</button>
-            <button type="submit" class="btn accent"${attr('disabled', pending)}>${pending ? '正在绑定…' : '绑定'}</button></div>
-        </form>`);
-    }
-    if (dialog.kind === 'create' && server) {
-      return wrap(`<h2 id="dialog-title">新建游戏账号</h2>
-        <p>将在 ${esc(fullName(server))} 上新建一个游戏账号，并绑定到当前通行证。</p>
-        <div class="row-buttons"><button type="button" class="btn" data-action="ui.close">取消</button>
-          <button type="button" class="btn accent" data-action="confirm.create" data-id="${esc(server.id)}"${attr('disabled', pending)}>${pending ? '正在创建…' : '新建'}</button></div>`);
-    }
     if (dialog.kind === 'licenses') {
       return wrap(`<h2 id="dialog-title">开源许可</h2>
         <pre class="licenses">${esc(ui.licenses ?? '正在读取…')}</pre>
@@ -466,11 +484,10 @@
     if (ui.dialog && !['logout', 'update', 'close'].includes(ui.dialog.kind) && !ready) ui.dialog = null;
     if (ui.dialog && ui.dialog.kind === 'update' && !newer()) ui.dialog = null;
     const server = ready ? current() : null;
-    // Bind / create close once the server has a game account; the game
-    // account card closes when the account or the selection goes away.
+    // The game account card closes when the account or the selection goes away.
     if (ui.dialog && ui.dialog.id) {
       const gone = !server || ui.dialog.id !== server.id;
-      if (gone || (ui.dialog.kind === 'player' ? !server.player : !!server.player)) { ui.dialog = null; ui.pending = null; }
+      if (gone || (ui.dialog.kind === 'player' && !server.player)) { ui.dialog = null; ui.pending = null; }
     }
     const key = ui.dialog ? 'dialog:' + ui.dialog.kind : ui.settings ? 'settings' : '';
     if (key !== sheetKey) { sheetKey = key; sheetOpenedAt = key ? performance.now() : 0; }
@@ -524,8 +541,6 @@
   const actions = {
     'ui.settings': (el) => { ui.settings = el.dataset.tab || 'general'; render(); },
     'ui.close': closeOverlay,
-    'ui.bind': (el) => { ui.dialog = { kind: 'bind', id: el.dataset.id }; render(); const input = $('bind-account'); if (input) input.focus(); },
-    'ui.create': (el) => { ui.dialog = { kind: 'create', id: el.dataset.id }; render(); },
     'ui.logout': () => { ui.dialog = { kind: 'logout' }; render(); },
     'ui.licenses': () => {
       ui.dialog = { kind: 'licenses' };
@@ -536,7 +551,6 @@
           .then(render);
       }
     },
-    'confirm.create': (el) => { ui.pending = 'create'; send('server.create', { id: el.dataset.id }); render(); },
     'confirm.logout': () => { ui.dialog = null; ui.settings = null; send('auth.logout'); render(); },
     'ui.update': () => { ui.dialog = { kind: 'update' }; render(); },
     'ui.account': () => { ui.settings = null; ui.dialog = { kind: 'account' }; render(); },
@@ -555,13 +569,7 @@
     'ui.closeRemember': (el) => { if (ui.dialog) ui.dialog.remember = el.checked; }
   };
 
-  const submits = {
-    bind: () => {
-      ui.pending = 'bind';
-      send('server.bind', { id: ui.dialog.id, account: $('bind-account').value, password: $('bind-password').value });
-      render();
-    }
-  };
+  const submits = {};
 
   let pressed = null;
   document.addEventListener('mousedown', (event) => { pressed = event.target; }, true);
@@ -665,11 +673,11 @@
   }
 
   window.Launcher = {
-    send, render, esc, attr, sw, section, icons, patch, toast,
+    send, render, esc, attr, sw, section, divider, icons, patch, toast,
     get state() { return state; },
     ui,
     extend(hooks) {
-      for (const key of ['stage', 'panel', 'general', 'game', 'mounted', 'messages']) if (hooks[key]) ext[key].push(hooks[key]);
+      for (const key of ['stage', 'panel', 'general', 'game', 'login', 'mounted', 'messages']) if (hooks[key]) ext[key].push(hooks[key]);
       for (const key of ['actions', 'changes', 'submits']) if (hooks[key]) Object.assign(ext[key], hooks[key]);
       if (hooks.wide) ext.wide = true;
       if (hooks.badge) ext.badge = hooks.badge;

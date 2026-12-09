@@ -1,10 +1,12 @@
 'use strict';
 // Developer build only (copied into dist\dev, never into the user build).
-// Adds the run log, per-server endpoint overrides, test password login,
-// client console, font and launch arguments on top of ui/app.js.
+// Adds the run log, per-server endpoint overrides, test password login, a
+// local Hook package per game and launch arguments on top of ui/app.js. Game
+// settings marked developer in game.json (client console, GM panel, ...) are
+// rendered by app.js.
 (() => {
   const L = window.Launcher;
-  const { esc, attr, sw, section, send } = L;
+  const { esc, attr, sw, section, send, divider } = L;
 
   // ---------- run log (persistent element, survives re-renders) ----------
   const log = document.createElement('div');
@@ -41,23 +43,43 @@
         ${dev.pid ? `<span class="mono">PID ${esc(dev.pid)}</span>` : ''}<span class="mono">${esc(dev.momoko)}</span></div></section>`;
   }
 
+  // Server origins a game can use. Each game module reports the ones it uses
+  // (developer.usedEndpoints); only those are shown and overridden.
+  const ENDPOINTS = {
+    sdk: { short: 'SDK', label: 'SDK', momoko: 'momokoSdk', input: 'dev-sdk', fallback: '' },
+    game: { short: '游戏', label: '游戏服务端', momoko: 'momokoGame', input: 'dev-game', fallback: '' },
+    resource: { short: '资源', label: '资源服务器', momoko: 'momokoResource', input: 'dev-resource', fallback: '官方资源' }
+  };
+  const usedEndpoints = (server) => (server.developer && server.developer.usedEndpoints) || ['sdk'];
+
   function serverPanel(server) {
     const endpoints = server.endpoints || {};
-    const dev = developer();
+    const setup = server.setup;
     const method = server.developer ? server.developer.loginMethod : 'passport';
+    // login 'launcher': the launcher signs in before starting; otherwise the game signs in on its own login screen.
+    const launcher = !setup || setup.login === 'launcher';
+    const label = launcher ? (method === 'password' ? '账号密码登录' : '通行证登录')
+      : (method === 'password' ? '游戏内账号密码登录' : '游戏内通行证登录');
     const idle = server.status === 'idle';
-    const loc = server.localization;
-    const overridden = (key, momokoKey) => endpoints[key] !== endpoints[momokoKey];
-    const row = (label, key, momokoKey) =>
-      `<span class="k">${label}</span><span class="v${overridden(key, momokoKey) ? ' changed' : ''}" title="${esc(endpoints[key])}">${esc(endpoints[key] || '官方')}</span>`;
+    const overridden = (key) => endpoints[key] !== endpoints[ENDPOINTS[key].momoko];
+    const rows = usedEndpoints(server).map((key) =>
+      `<span class="k">${ENDPOINTS[key].short}</span><span class="v${overridden(key) ? ' changed' : ''}" title="${esc(endpoints[key])}">${esc(endpoints[key] || '官方')}</span>`).join('');
+    const hook = server.developer || {};
+    const source = `<span class="k">组件</span><span class="v${hook.hook ? ' changed' : ''}" title="${esc(hook.hook || 'Momoko')}">${esc((hook.hook ? '本地 · ' : '') + (hook.hookVersion || '—'))}</span>`;
+    // The game's toggles (game.json), quick to flip before a launch.
+    const toggles = (setup ? setup.settings : []).filter((item) => item.type === 'toggle').map((item) => {
+      const id = `dev-quick-${esc(item.id)}`;
+      const blocked = !!item.disabled && item.value !== true;
+      return `<label class="dev-switch" for="${id}"><span>${esc(item.label)}</span>${sw(id, item.value === true, !idle || blocked,
+        `data-change="game.setting" data-game="${esc(server.game)}" data-item="${esc(item.id)}"`)}</label>`;
+    }).join('');
     return `<div class="card dev-panel">
-      <div class="dev-card-head"><span>本服务器 · <b>${method === 'password' ? '账号密码登录' : '通行证登录'}</b></span>
+      <div class="dev-card-head"><span>本服务器 · <b>${label}</b></span>
         <button type="button" class="link dev-link" data-action="ui.settings" data-tab="game">编辑</button></div>
-      <div class="dev-endpoints"><span class="k">应用</span><span class="v" title="${esc(server.id)}">${esc(server.id)}</span>${row('SDK', 'sdk', 'momokoSdk')}${row('游戏', 'game', 'momokoGame')}${row('资源', 'resource', 'momokoResource')}</div>
-      <label class="dev-switch" for="dev-console-quick"><span>客户端控制台</span>${sw('dev-console-quick', dev.clientConsole, !idle, 'data-change="dev.console" data-key="value"')}</label>
-      ${loc ? `<label class="dev-switch" for="dev-loc-quick"><span>汉化</span>${sw('dev-loc-quick', loc.enabled, !loc.package || !idle, `data-change="game.localization" data-game="${esc(server.game)}"`)}</label>` : ''}
-      <div class="buttons"><button type="button" class="btn" data-send="dev.loginOnly" data-id="${esc(server.id)}"${attr('disabled', !idle || (!server.player && method !== 'password'))}>仅登录</button>
-        <button type="button" class="btn" data-send="dev.cancel"${attr('disabled', server.status !== 'launching')}>取消操作</button></div></div>`;
+      <div class="dev-endpoints"><span class="k">应用</span><span class="v" title="${esc(server.id)}">${esc(server.id)}</span>${rows}${source}</div>
+      ${toggles}
+      <div class="buttons">${launcher ? `<button type="button" class="btn" data-send="dev.loginOnly" data-id="${esc(server.id)}"${attr('disabled', !idle || !setup || (!server.player && method !== 'password'))}>仅登录</button>
+        ` : ''}<button type="button" class="btn" data-send="dev.cancel"${attr('disabled', server.status !== 'launching')}>取消操作</button></div></div>`;
   }
 
   // ---------- settings ----------
@@ -65,7 +87,6 @@
     return `<div class="item input-row"><label for="${id}">${label}</label>
       <input id="${id}" class="field" spellcheck="false" value="${esc(value)}" placeholder="${esc(placeholder)}" ${data}></div>`;
   }
-  const divider = '<span class="divider" aria-hidden="true"></span>';
 
   function generalSections(state) {
     const dev = state.developer || {};
@@ -74,35 +95,45 @@
       <p class="dev-note">留空使用内置地址（构建参数 MomokoOrigin）。更换后需要重新登录通行证。</p>`, true);
   }
 
+  // 登录页上改 Momoko 地址：默认地址连不上时不用先登录也能换。
+  function loginMomoko(state) {
+    const dev = state.developer || {};
+    const own = dev.momoko !== dev.configMomoko ? dev.momoko : '';
+    return `<div class="dev-login">${inputRow('dev-login-momoko', 'Momoko 地址', own, dev.configMomoko, 'data-change="dev.momoko"')}</div>`;
+  }
+
   function gameSections(server, state) {
     const endpoints = server.endpoints || {};
-    const own = (key, momokoKey) => (endpoints[key] !== endpoints[momokoKey] ? endpoints[key] : '');
     const data = `data-change="dev.endpoints" data-id="${esc(server.id)}"`;
-    const servers = section('服务器', `<div class="group">
-        ${inputRow('dev-sdk', 'SDK', own('sdk', 'momokoSdk'), endpoints.momokoSdk, data)}${divider}
-        ${inputRow('dev-game', '游戏服务端', own('game', 'momokoGame'), endpoints.momokoGame, data)}${divider}
-        ${inputRow('dev-resource', '资源服务器', own('resource', 'momokoResource'), endpoints.momokoResource || '官方资源', data)}</div>
+    const inputs = usedEndpoints(server).map((key) => {
+      const field = ENDPOINTS[key];
+      const momoko = endpoints[field.momoko];
+      return inputRow(field.input, field.label, endpoints[key] !== momoko ? endpoints[key] : '', momoko || field.fallback, data);
+    }).join(divider);
+    const servers = section('服务器', `<div class="group">${inputs}</div>
       <p class="dev-note">留空使用 Momoko 下发的地址。</p>`, true);
 
-    const developer = server.developer || { loginMethod: 'passport', account: '', passwordSaved: false };
+    const developer = server.developer || { loginMethod: 'passport', account: '', passwordSaved: false, hook: '', hookVersion: '' };
     const password = developer.loginMethod === 'password';
+    // A game that signs in on its own login screen has no saved credentials: the game's SDK panel asks for them.
+    const launcher = !server.setup || server.setup.login === 'launcher';
     const methods = [['passport', '通行证'], ['password', '账号密码（测试）']].map(([key, label]) =>
       `<button type="button" aria-pressed="${developer.loginMethod === key}" data-send="dev.loginMethod" data-id="${esc(server.id)}" data-value="${key}">${label}</button>`).join('');
-    const credentials = password ? `<form class="group dev-credentials" data-submit="dev.password" data-id="${esc(server.id)}" autocomplete="off">
+    const credentials = password && launcher ? `<form class="group dev-credentials" data-submit="dev.password" data-id="${esc(server.id)}" autocomplete="off">
         ${inputRow('dev-account', '游戏账号', developer.account, '', '')}${divider}
         <div class="item input-row"><label for="dev-password">密码</label><input id="dev-password" class="field" type="password" data-keep
           placeholder="${developer.passwordSaved ? '已保存，重新输入可覆盖' : ''}">
           <button type="submit" class="btn">保存</button></div></form>` : '';
     const login = section('游戏登录方式', `<div class="seg full" role="group" aria-label="游戏登录方式">${methods}</div>${credentials}
-      <p class="dev-note">${password ? '直接用游戏账号密码登录 SDK，不经过 Momoko。只有以 -tags dev 编译的游戏服务器提供这个入口。密码保存在 Windows 凭据管理器。' : '用应用 ID 向 Momoko 申请启动票据，再换取游戏会话。'}</p>`, true);
+      <p class="dev-note">${launcher
+        ? (password ? '直接用游戏账号密码登录 SDK，不经过 Momoko。只有以 -tags dev 编译的游戏服务器提供这个入口。密码保存在 Windows 凭据管理器。' : '用应用 ID 向 Momoko 申请启动票据，再换取游戏会话。')
+        : (password ? '启动器不接管登录，在游戏的 SDK 登录弹窗输入账号密码，不经过 Momoko。只有以 -tags dev 编译的游戏服务器提供这个入口。' : '在游戏的登录界面登录，浏览器授权后由启动器申请启动票据，再换取游戏会话。')}</p>`, true);
 
     const dev = state.developer || {};
-    const debug = section('调试', `<div class="group">
-        <label class="item" for="dev-console"><span class="label"><span>客户端控制台</span><small>Unity / Hook 日志窗口</small></span>
-          ${sw('dev-console', dev.clientConsole, false, 'data-change="dev.console" data-key="value"')}</label>${divider}
-        ${inputRow('dev-font', '汉化字体', dev.font, '', 'data-change="dev.font"')}${divider}
-        ${inputRow('dev-args', '启动参数', dev.arguments, '空格分隔', 'data-change="dev.args"')}</div>`, true);
-    return servers + login + debug;
+    const hook = section('启动组件', `<div class="group">${inputRow('dev-hook', '本地包', developer.hook, 'Momoko 下发', `data-change="dev.hook" data-game="${esc(server.game)}"`)}</div>
+      <p class="dev-note">填不加密的 .mhook（这个游戏 windows-hook 的 pack.cmd 产出）就用本地包，每次开始游戏重新读取；留空用 Momoko 下发的。当前版本：${esc(developer.hookVersion || '—')}</p>`, true);
+    const debug = section('调试', `<div class="group">${inputRow('dev-args', '启动参数', dev.arguments, '空格分隔', 'data-change="dev.args"')}</div>`, true);
+    return servers + login + hook + debug;
   }
 
   L.extend({
@@ -113,6 +144,7 @@
     panel: (server) => (server ? serverPanel(server) : ''),
     general: generalSections,
     game: gameSections,
+    login: loginMomoko,
     mounted: () => {
       const slot = document.getElementById('dev-log-slot');
       if (slot && log.parentElement !== slot) {
@@ -125,12 +157,11 @@
       'dev.clear': () => { log.textContent = ''; }
     },
     changes: {
-      'dev.endpoints': (el) => send('dev.endpoints', {
-        id: el.dataset.id,
-        sdk: document.getElementById('dev-sdk').value,
-        game: document.getElementById('dev-game').value,
-        resource: document.getElementById('dev-resource').value
-      })
+      // Origins the game does not use have no input and are sent empty (cleared).
+      'dev.endpoints': (el) => {
+        const value = (id) => { const input = document.getElementById(id); return input ? input.value : ''; };
+        send('dev.endpoints', { id: el.dataset.id, sdk: value('dev-sdk'), game: value('dev-game'), resource: value('dev-resource') });
+      }
     },
     submits: {
       'dev.password': (form) => {

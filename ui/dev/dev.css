@@ -37,3 +37,4 @@
 .dev-credentials{margin-top:8px}
 .dev-credentials .item.input-row .btn{height:32px}
 .sheet.wide .item.input-row label{width:70px}
+.dev-login{margin-top:14px;padding-top:12px;border-top:1px solid var(--line,rgba(255,255,255,.08));text-align:left}

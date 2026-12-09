@@ -7,11 +7,14 @@ using Momoko.Launcher.Core;
 
 namespace Momoko.Launcher.Services;
 
-// Momoko passport first-party API (docs/login-protocol.md sections 1-4).
-// Replies use {code,message,data}; failures carry a PASSPORT_* code in message.
+// Momoko passport first-party API (docs/login-protocol.md sections 1-4) and
+// the Windows Hook package (Momoko docs/client-hook.md). Replies use
+// {code,message,data}; failures carry an error code (PASSPORT_*, CLIENT_HOOK_*)
+// in message. The Hook package download is the raw encrypted bytes.
 internal sealed class MomokoClient:IDisposable
 {
     private readonly HttpClient http=new(new HttpClientHandler{UseProxy=false}){Timeout=TimeSpan.FromSeconds(20)};
+    private readonly HttpClient download=new(new HttpClientHandler{UseProxy=false}){Timeout=TimeSpan.FromMinutes(10)};
     public string Origin { get; private set; }
 
     public MomokoClient(string origin){Origin=origin;}
@@ -39,25 +42,67 @@ internal sealed class MomokoClient:IDisposable
         =>SendAsync<MomokoEmpty,MomokoMe>("GET","/api/v1/me",accessToken,null,null,LauncherJson.Default.MomokoEnvelopeMomokoMe,cancellation);
 
     // Launch targets are addressed by client app ID (docs/login-protocol.md sections 2-5).
-    public Task<MomokoLaunchApps> AppsAsync(string accessToken,CancellationToken cancellation)
-        =>SendAsync<MomokoEmpty,MomokoLaunchApps>("GET","/api/v1/launch/apps",accessToken,null,null,
-            LauncherJson.Default.MomokoEnvelopeMomokoLaunchApps,cancellation);
+    public Task<MomokoLaunchServers> ServersAsync(string accessToken,CancellationToken cancellation)
+        =>SendAsync<MomokoEmpty,MomokoLaunchServers>("GET","/api/v1/launch/servers",accessToken,null,null,
+            LauncherJson.Default.MomokoEnvelopeMomokoLaunchServers,cancellation);
 
-    public Task<MomokoLink> BindAsync(string accessToken,string appId,MomokoLaunchBindRequest request,CancellationToken cancellation)
-        =>SendAsync("POST",AppPath(appId,"/bind"),accessToken,request,LauncherJson.Default.MomokoLaunchBindRequest,
-            LauncherJson.Default.MomokoEnvelopeMomokoLink,cancellation);
-
-    public Task<MomokoLink> CreateAccountAsync(string accessToken,string appId,CancellationToken cancellation)
-        =>SendAsync("POST",AppPath(appId,"/account"),accessToken,new MomokoEmpty(),
-            LauncherJson.Default.MomokoEmpty,LauncherJson.Default.MomokoEnvelopeMomokoLink,cancellation);
-
-    public Task<MomokoTicket> TicketAsync(string accessToken,string appId,CancellationToken cancellation)
-        =>SendAsync("POST",AppPath(appId,"/ticket"),accessToken,new MomokoEmpty(),
+    public Task<MomokoTicket> TicketAsync(string accessToken,string serverId,CancellationToken cancellation)
+        =>SendAsync("POST","/api/v1/launch/servers/"+Uri.EscapeDataString(serverId)+"/ticket",accessToken,new MomokoEmpty(),
             LauncherJson.Default.MomokoEmpty,LauncherJson.Default.MomokoEnvelopeMomokoTicket,cancellation);
 
-    private static string AppPath(string appId,string action)=>"/api/v1/launch/apps/"+Uri.EscapeDataString(appId)+action;
+    // The current Hook package of the server's game: version id, size and SHA-256 of the encrypted package, RSA public key.
+    public Task<MomokoLaunchHook> LaunchHookAsync(string accessToken,string serverId,string platform,CancellationToken cancellation)
+        =>SendAsync<MomokoEmpty,MomokoLaunchHook>("GET",HookPath(serverId,platform),accessToken,null,null,
+            LauncherJson.Default.MomokoEnvelopeMomokoLaunchHook,cancellation);
+
+    // The version key, sealed with the session key the request carries (RSA-OAEP with the version's public key).
+    public Task<MomokoLaunchHookKey> LaunchHookKeyAsync(string accessToken,string serverId,string platform,string id,string request,CancellationToken cancellation)
+        =>SendAsync("POST",HookPath(serverId,platform)+"/"+Uri.EscapeDataString(id)+"/key",accessToken,new MomokoLaunchHookKeyRequest(request),
+            LauncherJson.Default.MomokoLaunchHookKeyRequest,LauncherJson.Default.MomokoEnvelopeMomokoLaunchHookKey,cancellation);
+
+    // The encrypted package: at most size bytes.
+    public async Task<byte[]> DownloadLaunchHookAsync(string accessToken,string serverId,string platform,string id,long size,CancellationToken cancellation)
+    {
+        using var request=new HttpRequestMessage(HttpMethod.Get,Origin.TrimEnd('/')+HookPath(serverId,platform)+"/"+Uri.EscapeDataString(id));
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",accessToken);
+        HttpResponseMessage response;
+        try{response=await download.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,cancellation);}
+        catch(HttpRequestException error){throw new MomokoUnavailableException("无法连接 Momoko 通行证："+error.Message,error);}
+        catch(TaskCanceledException error) when(!cancellation.IsCancellationRequested)
+        {throw new MomokoUnavailableException("下载启动组件超时。",error);}
+        using(response)
+        {
+            if(!response.IsSuccessStatusCode)throw MomokoException.From(response.StatusCode,await response.Content.ReadAsStringAsync(cancellation));
+            await using var stream=await response.Content.ReadAsStreamAsync(cancellation);
+            var data=new byte[size];
+            var read=0;
+            try
+            {
+                while(read<data.Length)
+                {
+                    var count=await stream.ReadAsync(data.AsMemory(read),cancellation);
+                    if(count==0)break;
+                    read+=count;
+                }
+                if(read==data.Length&&await stream.ReadAsync(new byte[1],cancellation)!=0)read=-1;
+            }
+            catch(IOException error){throw new MomokoUnavailableException("下载启动组件中断："+error.Message,error);}
+            if(read!=data.Length)throw new InvalidDataException("下载的启动组件大小不对，请重试。");
+            return data;
+        }
+    }
+
+    private static string HookPath(string serverId,string platform)=>"/api/v1/launch/servers/"+Uri.EscapeDataString(serverId)+"/hooks/"+platform;
 
     public string PageUrl(string path)=>Origin.TrimEnd('/')+path;
+
+    // 浏览器授权页：玩家在这里核对 user_code 并授权这台设备。
+    public string AuthorizationPage(string userCode)=>PageUrl("/authorize?code="+Uri.EscapeDataString(userCode));
+
+    // Momoko 自己的页面（如付款页）：与通行证地址同源。
+    public bool OwnsPage(Uri page)=>page.Scheme is "http" or "https"&&
+        string.Equals(page.GetLeftPart(UriPartial.Authority),Origin.TrimEnd('/'),StringComparison.OrdinalIgnoreCase);
+
 
     private async Task<TResult> SendAsync<TBody,TResult>(string method,string path,string? accessToken,TBody? body,
         JsonTypeInfo<TBody>? bodyType,JsonTypeInfo<MomokoEnvelope<TResult>> resultType,CancellationToken cancellation)
@@ -85,7 +130,7 @@ internal sealed class MomokoClient:IDisposable
         }
     }
 
-    public void Dispose()=>http.Dispose();
+    public void Dispose(){http.Dispose();download.Dispose();}
 }
 
 internal class MomokoException(HttpStatusCode status,string code,string message):Exception(message)
@@ -114,13 +159,12 @@ internal class MomokoException(HttpStatusCode status,string code,string message)
         "PASSPORT_AUTH_DENIED"=>"已在浏览器中拒绝授权。",
         "PASSPORT_AUTH_EXPIRED"=>"授权已过期，请重新登录。",
         "PASSPORT_TOO_MANY_REQUESTS"=>"请求过于频繁，请稍后再试。",
-        "PASSPORT_PUBLIC_URL_UNSET"=>"Momoko 通行证还没有配置对外地址，请联系服务器维护者。",
         "PASSPORT_ACCOUNT_DISABLED"=>"这个通行证账号已被停用。",
         "PASSPORT_UNAUTHORIZED"=>"登录已失效，请重新登录。",
         "PASSPORT_INVALID_ARGUMENT"=>"请求参数无效。",
         "PASSPORT_GAME_ACCOUNT_REQUIRED"=>"还没有绑定这台服务器的游戏账号。",
         "PASSPORT_SERVER_NOT_FOUND"=>"这台游戏服务器已不存在。",
-        "PASSPORT_APP_NOT_FOUND"=>"这个启动目标已不存在，请刷新服务器列表。",
+        "PASSPORT_LAUNCH_NO_ACCESS"=>"这台服务器要接受邀请才能玩。",
         "PASSPORT_SERVER_NOT_BINDABLE"=>"这台服务器暂不开放绑定。",
         "PASSPORT_BIND_UNSUPPORTED"=>"这台服务器不支持绑定游戏账号。",
         "PASSPORT_ALREADY_LINKED"=>"这台服务器上已经绑定了游戏账号。",
@@ -128,8 +172,11 @@ internal class MomokoException(HttpStatusCode status,string code,string message)
         "PASSPORT_BIND_COOLDOWN"=>"刚解绑过这台服务器的账号，冷却期内只能重新绑定原账号。",
         "PASSPORT_GAME_CREDENTIALS_INVALID"=>"游戏账号或密码不正确。",
         "PASSPORT_BIND_TOO_MANY_ATTEMPTS"=>"绑定尝试次数过多，请稍后再试。",
-        "PASSPORT_GAME_UNAVAILABLE"=>"游戏服务器暂时无法连接。",
+        "PASSPORT_GAME_UNAVAILABLE"=>"这台服务器暂时无法启动，请稍后再试。",
         "PASSPORT_GAME_PLAYER_NOT_FOUND"=>"游戏账号不存在。",
+        "CLIENT_HOOK_NOT_FOUND"=>"这个游戏暂不支持用启动器启动。",
+        "CLIENT_HOOK_KEY_REQUEST_INVALID"=>"启动组件校验失败，请稍后再试。",
+        "CLIENT_HOOK_PLATFORM_INVALID"=>"Momoko 不提供这个平台的启动组件。",
         ""=>$"Momoko 通行证返回错误（HTTP {(int)status}）。",
         _=>$"Momoko 通行证返回错误：{code}"
     };
@@ -140,21 +187,28 @@ internal sealed class MomokoUnavailableException(string message,Exception? inner
 internal sealed record MomokoEnvelope<T>(int Code,string? Message,T? Data);
 internal sealed record MomokoError(int Code,string? Message);
 internal sealed record MomokoEmpty;
-internal sealed record MomokoClientAuthRequest(string Client,string DeviceId,string Device);
-internal sealed record MomokoClientAuthorization(string DeviceCode,string UserCode,string VerificationUrl,long Interval,long ExpiresIn);
+// Game 为客户端所属的游戏（启动器本身为空）；ServerId 为已选好的服务器；VerifyCode 为授权页是否请玩家核对代码。
+internal sealed record MomokoClientAuthRequest(string Game,string DeviceId,string Device,string ServerId,bool VerifyCode);
+internal sealed record MomokoClientAuthorization(string DeviceCode,string UserCode,long Interval,long ExpiresIn);
 internal sealed record MomokoClientTokenRequest(string DeviceCode);
 internal sealed record MomokoRefreshRequest(string RefreshToken);
 internal sealed record MomokoTokens(string? AccessToken,string? RefreshToken,long ExpiresIn);
 internal sealed record MomokoMe(string Id,string Username,string? Name,string? Email,bool EmailVerified,string? Avatar,
     bool TotpEnabled,DateTimeOffset? CreateTime,DateTimeOffset? LastLoginAt);
-internal sealed record MomokoServerBrief(string Id,string Game,string? GameName,string Name,string? State,int Online,string? Theme,string? Cover);
-internal sealed record MomokoLink(string Id,string PlayerId,string? DisplayId,string? Account,string? Nickname,int Level,string? Method,
-    DateTimeOffset? LinkedAt,DateTimeOffset? LastSeenAt);
+// AppIcon and AppBackground: links (object storage) of the icon and the background (image or video) uploaded
+// for this server in Momoko; the launcher shows only these, empty when not uploaded.
+internal sealed record MomokoServerBrief(string Id,string Game,string? GameName,string Name,string? State,int Online,string? Theme,
+    string? AppIcon,string? AppBackground);
+// The passport user's account in the game (the game creates it on the first
+// ticket login); null until then.
+internal sealed record MomokoGameAccount(string PlayerId,string? DisplayId,string? Account,string? Nickname,int Level,string? AvatarAsset);
 internal sealed record MomokoEndpoints(string Sdk,string Game,string Resource);
-// Icon and Background: links (object storage) of the game icon and the game
-// page background (image or video) uploaded for this server; empty when not set.
-internal sealed record MomokoLaunchApp(string AppId,MomokoServerBrief Server,MomokoEndpoints Endpoints,MomokoLink? Link,bool Bindable,string? BlockReason,
-    string? Icon,string? Background);
-internal sealed record MomokoLaunchApps(MomokoLaunchApp[] Apps);
-internal sealed record MomokoLaunchBindRequest(string Account,string Password);
-internal sealed record MomokoTicket(string Ticket,long ExpiresIn,string PlayerId,string? DisplayId);
+// Access: ok, or no_access (invite-only server and no accepted invite). Ready: the server can be launched now.
+internal sealed record MomokoLaunchServer(MomokoServerBrief Server,MomokoEndpoints Endpoints,MomokoGameAccount? Account,string? Access,bool Ready,
+    DateTimeOffset? LastLaunchAt);
+internal sealed record MomokoLaunchServers(MomokoLaunchServer[] Servers);
+internal sealed record MomokoTicket(string Ticket,long ExpiresIn);
+// Sha256: lowercase hex of the encrypted package; PublicKey: the version's RSA public key (PKIX DER, base64).
+internal sealed record MomokoLaunchHook(string Id,string Sha256,long Size,string PublicKey);
+internal sealed record MomokoLaunchHookKeyRequest(string Request);
+internal sealed record MomokoLaunchHookKey(string Key);

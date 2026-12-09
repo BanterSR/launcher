@@ -158,11 +158,9 @@ img{-webkit-user-drag:none}
 .rail .slot.current::before{height:30px}
 .rail .game{position:relative;width:46px;height:46px;flex:none;padding:0;border:0;border-radius:14px;overflow:hidden;background:var(--avatar-bg);
   opacity:.5;transition:opacity .12s}
-.rail .game img{width:100%;height:100%;border-radius:14px;object-fit:cover;object-position:50% 8%}
-.rail .game .initial{width:100%;height:100%;border-radius:14px;display:flex;align-items:center;justify-content:center;
-  font-family:var(--font-mark);font-size:18px;font-weight:700;color:var(--avatar-text)}
+.rail .game img{width:100%;height:100%;border-radius:14px;object-fit:cover}
+.rail .game .blank{display:block;width:100%;height:100%;border-radius:14px;background:var(--avatar-bg)}
 .rail .game:hover,.rail .game[aria-current=page]{opacity:1}
-.rail .game[aria-current=page] .initial{background:var(--accent);color:var(--on-accent)}
 .rail .fill{flex:1}
 .rail .icon{width:40px;height:40px;border:0;border-radius:20px;background:none;color:var(--rail-icon);display:flex;align-items:center;justify-content:center}
 .rail .icon:hover{background:var(--btn)}
@@ -304,9 +302,8 @@ label.item{cursor:pointer}
 .card-pop .who .label>span{font-size:16px;font-weight:900;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card-pop .who small{font-size:12px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card-pop .game-icon{width:40px;height:40px;flex:none;border-radius:12px;overflow:hidden;background:var(--avatar-bg)}
-.card-pop .game-icon img{display:block;width:100%;height:100%;object-fit:cover;object-position:50% 8%}
-.card-pop .game-icon .initial{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
-  font-family:var(--font-mark);font-size:16px;font-weight:700;color:var(--avatar-text)}
+.card-pop .game-icon img{display:block;width:100%;height:100%;object-fit:cover}
+.card-pop .game-icon .blank{display:block;width:100%;height:100%}
 .card-pop .facts{margin-top:16px;padding:2px 14px;border-radius:14px;background:var(--group);border:1px solid var(--group-border)}
 .card-pop .fact{display:flex;align-items:baseline;gap:12px;padding:9px 0;font-size:12.5px}
 .card-pop .fact+.fact{border-top:1px solid var(--divider)}

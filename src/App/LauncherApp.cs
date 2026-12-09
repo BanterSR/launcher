@@ -1,16 +1,15 @@
 using System.Globalization;
 using System.Text.Json;
 using Momoko.Launcher.Core;
-using Momoko.Launcher.Games;
-using Momoko.Launcher.Games.Gakumas;
+using Momoko.Launcher.Hooks;
 using Momoko.Launcher.Host;
 using Momoko.Launcher.Services;
 
 namespace Momoko.Launcher.App;
 
-// Owns the launcher state: Momoko passport session, launchable apps, game
-// runs and settings. ui/app.js sends actions; every change is published back
-// as one state message.
+// Owns the launcher state: Momoko passport session, launchable servers, the
+// games' Hook packages and runs (LauncherApp.Games.cs) and settings. ui/app.js
+// sends actions; every change is published back as one state message.
 internal sealed partial class LauncherApp
 {
 #if DEV
@@ -19,18 +18,18 @@ internal sealed partial class LauncherApp
     public const bool Developer=false;
 #endif
     private const string PassportCredential="Momoko.Launcher/Passport/";
+    private const string InGameCredential="Momoko.Launcher/InGame/";
     private static string DeviceName=>Developer?"Momoko 启动器 Dev (Windows)":"Momoko 启动器 (Windows)";
 
     private readonly HostWindow window;
     private readonly string builtInMomoko;
     private readonly LauncherSettings settings;
     private readonly MomokoClient momoko;
+    private readonly HookStore hooks;
     private readonly SdkClient sdk=new();
     private readonly UpdateClient updates=new();
     private readonly MediaCache media=new();
-    private readonly GameModule[] modules=[new GakumasGame()];
     private readonly SemaphoreSlim tokenGate=new(1,1);
-    private readonly Dictionary<string,GameRun> runs=new(StringComparer.Ordinal);
 
     private string phase="starting";
     private string? notice;
@@ -41,7 +40,7 @@ internal sealed partial class LauncherApp
     private CancellationTokenSource? authorizing;
     private bool loginBusy;
     private string? loginError;
-    private MomokoLaunchApp[] apps=[];
+    private MomokoLaunchServer[] apps=[];
     private CancellationTokenSource? operation;
     private bool closing;
     private bool updateStarted;
@@ -53,23 +52,18 @@ internal sealed partial class LauncherApp
     private int updateProgress=-1;
 
     // A browser authorization in progress (docs/login-protocol.md section 1.1).
-    private sealed record ClientAuthorization(string DeviceCode,string UserCode,string VerificationUrl,int Interval,DateTime Expires);
-
-    private sealed class GameRun
-    {
-        public string Status="idle";
-        public string? AppId;
-        public bool Watching;
-    }
+    private sealed record ClientAuthorization(string DeviceCode,string UserCode,string Page,int Interval,DateTime Expires);
 
     public LauncherApp(HostWindow window,string builtInMomoko,LauncherSettings settings)
     {
         this.window=window;this.builtInMomoko=builtInMomoko;this.settings=settings;
         momoko=new MomokoClient(MomokoOrigin);
+        hooks=new HookStore(momoko);
     }
 
     private string MomokoOrigin=>DeveloperMomoko()??builtInMomoko;
     private string CredentialTarget=>PassportCredential+MomokoOrigin;
+    private string InGameCredentialOf(string game)=>InGameCredential+game+"/"+MomokoOrigin;
 
     public void Start()
     {
@@ -80,7 +74,7 @@ internal sealed partial class LauncherApp
         window.TrayCommand+=OnTrayCommand;
         window.Failed+=message=>{LauncherLog.Error(message);Dialogs.Error(window.Handle,message);window.Destroy();};
         AttachDeveloperLog();
-        foreach(var module in modules)WatchCleanup(module);
+        ResumeSessions();
     }
 
     // ---------------------------------------------------------------- messages
@@ -118,25 +112,30 @@ internal sealed partial class LauncherApp
                 case "theme.set":SetTheme(Text(root,"value"));break;
                 case "theme.system":if(settings.Theme=="system")window.SetBackground(root.TryGetProperty("dark",out var dark)&&dark.ValueKind==JsonValueKind.True);break;
                 case "auth.start":Run(StartAuthorizationAsync);break;
-                case "auth.reopen":if(authorization is not null)HostWindow.OpenExternal(authorization.VerificationUrl);break;
+                case "auth.reopen":if(authorization is not null)HostWindow.OpenExternal(authorization.Page);break;
                 case "auth.cancel":CancelAuthorization();loginError=null;Publish();break;
                 case "auth.logout":Run(LogoutAsync);break;
                 case "auth.retry":Run(RestoreAsync);break;
                 case "open.register":HostWindow.OpenExternal(momoko.PageUrl("/register"));break;
                 case "open.forgot":HostWindow.OpenExternal(momoko.PageUrl("/forgot"));break;
                 case "open.account":HostWindow.OpenExternal(momoko.PageUrl("/account"));break;
+                case "open.invite":HostWindow.OpenExternal(momoko.PageUrl("/invite"));break;
                 // The passport's game space for a server (passport web /games/{serverId}).
                 case "open.gameSpace":{var id=Text(root,"id");Guard(()=>HostWindow.OpenExternal(momoko.PageUrl("/games/"+Uri.EscapeDataString(Server(id).Server.Id))));break;}
                 case "open.logs":HostWindow.OpenFolder(AppPaths.Logs);break;
                 case "server.select":settings.Selected=Text(root,"id");SaveSettings();Publish();break;
                 case "server.refresh":Run(RefreshServersAsync);break;
                 case "server.launch":{var id=Text(root,"id");Run(()=>LaunchAsync(id,true));break;}
-                case "server.bind":{var id=Text(root,"id");var account=Text(root,"account");var password=Text(root,"password");Run(()=>BindAsync(id,account,password));break;}
-                case "server.create":{var id=Text(root,"id");Run(()=>CreateAccountAsync(id));break;}
                 case "game.browse":Guard(()=>BrowseExecutable(Text(root,"game")));break;
-                case "game.localization":{var game=Text(root,"game");var enabled=root.TryGetProperty("enabled",out var value)&&value.ValueKind==JsonValueKind.True;Guard(()=>SetLocalization(game,enabled));break;}
-                case "game.importLocalization":{var game=Text(root,"game");Run(()=>ImportLocalizationAsync(game));break;}
-                case "game.freeResolution":{var game=Text(root,"game");var enabled=root.TryGetProperty("enabled",out var value)&&value.ValueKind==JsonValueKind.True;Guard(()=>SetFreeResolution(game,enabled));break;}
+                case "game.setting":
+                {
+                    var game=Text(root,"game");var item=Text(root,"item");
+                    var value=root.TryGetProperty("enabled",out var enabled)?enabled.Clone():root.TryGetProperty("value",out var text)?text.Clone():default;
+                    Guard(()=>SetGameSetting(game,item,value));
+                    break;
+                }
+                case "game.import":{var game=Text(root,"game");var item=Text(root,"item");Run(()=>ImportAsync(game,item));break;}
+                case "hook.retry":{var game=Text(root,"game");Run(()=>LoadHookAsync(game));break;}
                 default:
                     if(!OnDeveloperMessage(type,root))LauncherLog.Warn("未知的界面消息："+type);
                     break;
@@ -185,13 +184,24 @@ internal sealed partial class LauncherApp
 
     // ---------------------------------------------------------------- passport
 
+    // A saved login with its account and launch targets shows the game page at
+    // once (media from the local cache); Momoko is then asked again and the
+    // page updates when something changed.
     private async Task RestoreAsync()
     {
-        phase="starting";notice=null;loginError=null;Publish();
+        notice=null;loginError=null;
         StoredSecret? saved=null;
         try{saved=CredentialStore.Load(CredentialTarget);}
         catch(Exception error){LauncherLog.Error("读取保存的通行证登录失败："+error.Message);}
         if(saved is null){phase="login";Publish();return;}
+        if(settings.Account is not null&&settings.Servers is not null)
+        {
+            apps=settings.Servers;
+            phase="ready";
+            SyncMedia();
+        }
+        else phase="starting";
+        Publish();
         refreshToken=saved.Secret;
         try
         {
@@ -223,8 +233,8 @@ internal sealed partial class LauncherApp
         ClientAuthorization pending;
         try
         {
-            var started=await momoko.AuthorizeClientAsync(new MomokoClientAuthRequest("launcher",settings.DeviceId,DeviceName),CancellationToken.None);
-            pending=new ClientAuthorization(started.DeviceCode,started.UserCode,AuthorizationPage(started.VerificationUrl),
+            var started=await momoko.AuthorizeClientAsync(new MomokoClientAuthRequest("",settings.DeviceId,DeviceName,"",true),CancellationToken.None);
+            pending=new ClientAuthorization(started.DeviceCode,started.UserCode,momoko.AuthorizationPage(started.UserCode),
                 (int)Math.Clamp(started.Interval,1,30),DateTime.UtcNow.AddSeconds(Math.Max(30,started.ExpiresIn)));
         }
         catch(Exception error) when(error is MomokoException or MomokoUnavailableException)
@@ -236,7 +246,7 @@ internal sealed partial class LauncherApp
         var cancel=new CancellationTokenSource();
         authorization=pending;authorizing=cancel;
         LauncherLog.Write($"已在浏览器中打开通行证授权页，验证码 {pending.UserCode}");
-        HostWindow.OpenExternal(pending.VerificationUrl);
+        HostWindow.OpenExternal(pending.Page);
         Publish();
         try{await PollAuthorizationAsync(pending,cancel.Token);}
         finally
@@ -245,14 +255,6 @@ internal sealed partial class LauncherApp
             cancel.Dispose();
             Publish();
         }
-    }
-
-    private string AuthorizationPage(string url)
-    {
-        if(!Uri.TryCreate(url,UriKind.Absolute,out var page)||page.Scheme is not ("https" or "http")||
-           !string.Equals(page.Host,new Uri(MomokoOrigin).Host,StringComparison.OrdinalIgnoreCase))
-            throw new MomokoUnavailableException("Momoko 通行证返回的授权页地址无效："+url);
-        return page.AbsoluteUri;
     }
 
     private async Task PollAuthorizationAsync(ClientAuthorization pending,CancellationToken cancellation)
@@ -352,21 +354,23 @@ internal sealed partial class LauncherApp
 
     private async Task LoadServersAsync(CancellationToken cancellation)
     {
-        var list=await momoko.AppsAsync(await AccessAsync(cancellation),cancellation);
-        apps=list.Apps.Where(server=>ModuleOf(server.Server.Game) is not null).ToArray();
-        if(settings.Selected is null||apps.All(app=>app.AppId!=settings.Selected))
-            settings.Selected=apps.FirstOrDefault()?.AppId;
+        var list=await momoko.ServersAsync(await AccessAsync(cancellation),cancellation);
+        apps=list.Servers;
+        if(settings.Selected is null||apps.All(app=>app.Server.Id!=settings.Selected))
+            settings.Selected=apps.FirstOrDefault()?.Server.Id;
+        settings.Servers=apps;
         SaveSettings();
         LauncherLog.Write($"可启动的服务器：{apps.Length} 台");
         SyncMedia();
+        LoadHooks();
     }
 
-    // Game icons and backgrounds are shown from the local cache; links that
-    // are new or changed download in the background and the page updates as
-    // each file arrives (Services.MediaCache).
+    // Server icons and backgrounds (the ones uploaded in Momoko, nothing else)
+    // are shown from the local cache; links that are new or changed download in
+    // the background and the page updates as each file arrives (Services.MediaCache).
     private async void SyncMedia()
     {
-        var links=apps.SelectMany(app=>new[]{app.Icon,app.Background}).ToArray();
+        var links=apps.SelectMany(app=>new[]{app.Server.AppIcon,app.Server.AppBackground}).ToArray();
         try{await media.SyncAsync(links,Publish,CancellationToken.None);}
         catch(Exception error){Report(error);}
     }
@@ -391,144 +395,16 @@ internal sealed partial class LauncherApp
 
     private void ForgetLogin()
     {
-        CancelAuthorization();accessToken=null;refreshToken=null;apps=[];
-        try{CredentialStore.Delete(CredentialTarget);}
+        var known=apps.Select(app=>app.Server.Game).Concat(settings.Games.Keys).Concat(games.Keys).Distinct().ToArray();
+        CancelAuthorization();accessToken=null;refreshToken=null;apps=[];settings.Servers=null;
+        try
+        {
+            CredentialStore.Delete(CredentialTarget);
+            foreach(var game in known)CredentialStore.Delete(InGameCredentialOf(game));
+        }
         catch(Exception error){LauncherLog.Error("删除保存的通行证登录失败："+error.Message);}
         settings.Account=null;
         SaveSettings();
-    }
-
-    // ---------------------------------------------------------------- launch targets (client apps)
-
-    private GameModule? ModuleOf(string game)=>modules.FirstOrDefault(module=>module.Id==game);
-
-    private MomokoLaunchApp Server(string id)=>apps.FirstOrDefault(app=>app.AppId==id)
-        ?? throw new InvalidOperationException("找不到这台游戏服务器，请刷新列表。");
-
-    private GameRun RunOf(string module)
-    {
-        if(!runs.TryGetValue(module,out var run))runs[module]=run=new GameRun();
-        return run;
-    }
-
-    private async Task BindAsync(string id,string account,string password)
-    {
-        account=account.Trim();
-        if(account.Length==0||password.Length==0)throw new InvalidDataException("请输入游戏账号和密码。");
-        var link=await momoko.BindAsync(await AccessAsync(CancellationToken.None),id,new MomokoLaunchBindRequest(account,password),CancellationToken.None);
-        LauncherLog.Ok($"已绑定游戏账号：应用 {id}，玩家 {link.PlayerId}");
-        await LoadServersAsync(CancellationToken.None);
-        Toast("ok","已绑定游戏账号。");
-        Publish();
-    }
-
-    private async Task CreateAccountAsync(string id)
-    {
-        var link=await momoko.CreateAccountAsync(await AccessAsync(CancellationToken.None),id,CancellationToken.None);
-        LauncherLog.Ok($"已创建游戏账号：应用 {id}，玩家 {link.PlayerId}");
-        await LoadServersAsync(CancellationToken.None);
-        Toast("ok","已创建新的游戏账号。");
-        Publish();
-    }
-
-    private GameEndpoints EndpointsOf(MomokoLaunchApp server)
-    {
-        var endpoints=new GameEndpoints(server.Endpoints.Sdk,server.Endpoints.Game,server.Endpoints.Resource);
-        return DeveloperEndpoints(server.AppId,endpoints);
-    }
-
-    private async Task LaunchAsync(string id,bool startGame)
-    {
-        if(operation is not null)return;
-        var server=Server(id);
-        var module=ModuleOf(server.Server.Game)!;
-        var run=RunOf(module.Id);
-        if(run.Status!="idle")throw new InvalidOperationException("游戏正在运行或清理中，请等游戏退出。");
-        var game=settings.Game(module.Id);
-        var executable=game.Executable??module.DefaultExecutable;
-        if(startGame)module.ValidateExecutable(executable);
-        var endpoints=EndpointsOf(server);
-        operation=new CancellationTokenSource();
-        var cancellation=operation.Token;
-        run.Status="launching";run.AppId=id;
-        SetDeveloperStatus(startGame?"正在启动…":"正在登录…","");
-        Publish();
-        try
-        {
-            var session=await SessionAsync(server,endpoints,cancellation);
-            LauncherLog.Ok($"[{module.Id}] 游戏服务器登录成功：玩家 {session.PlayerId}，user {session.UserId}");
-            if(!startGame){run.Status="idle";run.AppId=null;SetDeveloperStatus("登录成功","");return;}
-            var progress=new Progress<string>(line=>LauncherLog.Write($"[{module.Id}] {line}"));
-            var launch=new GameLaunch(executable,endpoints,session,module.SupportsLocalization&&game.Localization,
-                LocalizationFont(),module.SupportsFreeResolution&&game.FreeResolution,ClientConsole(),LaunchArguments());
-            var pid=await module.LaunchAsync(launch,progress,cancellation);
-            run.Status="running";
-            SetDeveloperStatus("游戏运行中",pid.ToString(CultureInfo.InvariantCulture));
-            LauncherLog.Ok($"[{module.Id}] 游戏已启动，入口 PID={pid}");
-            WatchCleanup(module);
-        }
-        catch(OperationCanceledException)
-        {
-            LauncherLog.Warn("已取消当前操作。");
-            run.Status="idle";run.AppId=null;SetDeveloperStatus("已取消","");
-            WatchCleanup(module);
-        }
-        catch
-        {
-            run.Status="idle";run.AppId=null;SetDeveloperStatus("操作失败","");
-            WatchCleanup(module);
-            throw;
-        }
-        finally
-        {
-            operation?.Dispose();operation=null;
-            Publish();
-        }
-    }
-
-    private async Task<SdkSession> SessionAsync(MomokoLaunchApp server,GameEndpoints endpoints,CancellationToken cancellation)
-    {
-        var developerSession=await DeveloperSessionAsync(server,endpoints,cancellation);
-        if(developerSession is not null)return developerSession;
-        if(server.Link is null)throw new InvalidOperationException("请先绑定或创建这台服务器的游戏账号。");
-        var token=await AccessAsync(cancellation);
-        LauncherLog.Write($"[{server.Server.Game}] 正在申请启动票据… 应用 {server.AppId}，服务器 {server.Server.Id}");
-        var ticket=await momoko.TicketAsync(token,server.AppId,cancellation);
-        LauncherLog.Write($"[{server.Server.Game}] 正在用启动票据登录游戏服务器… {endpoints.Sdk}");
-        return await sdk.TicketLoginAsync(endpoints.Sdk,ticket.Ticket,cancellation);
-    }
-
-    // After a launch, and at startup for a session left by an earlier run:
-    // wait until no process from the game folder runs, then remove the residue.
-    private async void WatchCleanup(GameModule module)
-    {
-        var run=RunOf(module.Id);
-        if(run.Watching)return;
-        string? path;
-        try{path=module.PendingSession();}
-        catch(Exception error){Report(error);return;}
-        if(path is null)return;
-        run.Watching=true;
-        try
-        {
-            while(await Task.Run(()=>module.IsRunning(path)))
-            {
-                if(run.Status!="running"){run.Status="running";Publish();}
-                await Task.Delay(1000);
-            }
-            run.Status="cleaning";Publish();
-            var report=await Task.Run(module.Cleanup);
-            foreach(var line in report)LauncherLog.Write($"[{module.Id}] {line}");
-            LauncherLog.Ok($"[{module.Id}] 游戏已退出，登录残留已清理。");
-            SetDeveloperStatus("游戏已退出 · 残留已清理","");
-        }
-        catch(Exception error){Report(error);}
-        finally
-        {
-            run.Watching=false;run.Status="idle";run.AppId=null;
-            Publish();
-            if(closing)TryClose();
-        }
     }
 
     // ---------------------------------------------------------------- updates
@@ -617,8 +493,7 @@ internal sealed partial class LauncherApp
         Shutdown();
     }
 
-    private string? UpdateBlocked()=>operation is not null||runs.Values.Any(run=>run.Status!="idle")
-        ?"游戏正在启动、运行或清理，退出游戏后再更新。":null;
+    private string? UpdateBlocked()=>GamesBusy?"游戏正在启动、运行或清理，退出游戏后再更新。":null;
 
     private static bool UpdateEnabled=>!Developer&&UpdateClient.Current is not null;
 
@@ -635,69 +510,6 @@ internal sealed partial class LauncherApp
         SaveSettings();
         window.SetBackground(value=="dark"||(value=="system"&&Dialogs.SystemDark()));
         Publish();
-    }
-
-    private void BrowseExecutable(string gameId)
-    {
-        var module=ModuleOf(gameId)??throw new InvalidOperationException("未知的游戏："+gameId);
-        var game=settings.Game(module.Id);
-        var path=Dialogs.OpenFile(window.Handle,"选择 "+module.ExecutableName,game.Executable??module.DefaultExecutable,
-            $"游戏程序 ({module.ExecutableName})",module.ExecutableName);
-        if(path is null)return;
-        module.ValidateExecutable(path);
-        game.Executable=Path.GetFullPath(path);
-        SaveSettings();
-        LauncherLog.Write($"[{module.Id}] 游戏程序：{game.Executable}");
-        Publish();
-    }
-
-    private void SetLocalization(string gameId,bool enabled)
-    {
-        var module=ModuleOf(gameId)??throw new InvalidOperationException("未知的游戏："+gameId);
-        if(!module.SupportsLocalization)return;
-        if(enabled&&module.Localization is null)throw new InvalidDataException("请先导入汉化包，再开启汉化。");
-        settings.Game(module.Id).Localization=enabled;
-        SaveSettings();
-        Publish();
-    }
-
-    // Read by the game hook at launch, so it changes only while the game is not running.
-    private void SetFreeResolution(string gameId,bool enabled)
-    {
-        var module=ModuleOf(gameId)??throw new InvalidOperationException("未知的游戏："+gameId);
-        if(!module.SupportsFreeResolution)return;
-        if(RunOf(module.Id).Status!="idle")throw new InvalidOperationException("游戏运行中不能更改自由分辨率，请先退出游戏。");
-        settings.Game(module.Id).FreeResolution=enabled;
-        SaveSettings();
-        LauncherLog.Write($"[{module.Id}] 自由分辨率：{(enabled?"开启":"关闭")}");
-        Publish();
-    }
-
-    private async Task ImportLocalizationAsync(string gameId)
-    {
-        var module=ModuleOf(gameId)??throw new InvalidOperationException("未知的游戏："+gameId);
-        if(RunOf(module.Id).Status!="idle")throw new InvalidOperationException("游戏运行中不能导入汉化包，请先退出游戏。");
-        if(operation is not null)return;
-        var path=Dialogs.OpenFile(window.Handle,"选择汉化压缩包","","汉化压缩包 (*.zip)","*.zip");
-        if(path is null)return;
-        operation=new CancellationTokenSource();
-        var cancellation=operation.Token;
-        try
-        {
-            LauncherLog.Write($"[{module.Id}] 正在导入汉化包：{path}");
-            var progress=new Progress<string>(line=>LauncherLog.Write($"[{module.Id}] {line}"));
-            var info=await Task.Run(()=>module.ImportLocalization(path,progress,cancellation),cancellation);
-            foreach(var problem in info.Skipped)LauncherLog.Warn($"[{module.Id}] 未导入：{problem}");
-            LauncherLog.Ok($"[{module.Id}] 汉化包导入完成：{info.Files} 个文件，忽略 {info.Ignored} 个，未通过校验 {info.Skipped.Length} 个");
-            settings.Game(module.Id).Localization=true;
-            SaveSettings();
-            Toast("ok",info.Skipped.Length==0?$"汉化包已导入（{info.Files} 个文件）。":$"汉化包已导入，{info.Skipped.Length} 个文件未通过校验，详见日志。");
-        }
-        finally
-        {
-            operation?.Dispose();operation=null;
-            Publish();
-        }
     }
 
     private void SaveSettings()
@@ -755,19 +567,16 @@ internal sealed partial class LauncherApp
         {
             foreach(var server in apps)
             {
-                var run=RunOf(ModuleOf(server.Server.Game)!.Id);
+                var game=GameOf(server.Server.Game);
                 var text=$"启动 {TitleOf(server)} ({server.Server.Name})";
-                if(run.Status!="idle"&&run.AppId==server.AppId)text+=run.Status switch{"running"=>" · 运行中","cleaning"=>" · 清理中",_=>" · 启动中"};
-                items.Add(new TrayItem(text,"launch:"+server.AppId,CanLaunch(server)));
+                if(game.Status!="idle"&&game.ServerId==server.Server.Id)text+=game.Status switch{"running"=>" · 运行中","cleaning"=>" · 清理中",_=>" · 启动中"};
+                items.Add(new TrayItem(text,"launch:"+server.Server.Id,CanLaunch(server)));
             }
             items.Add(TrayItem.Separator);
         }
         items.Add(new TrayItem("打开设置","settings",true));
         return items;
     }
-
-    private bool CanLaunch(MomokoLaunchApp server)=>operation is null&&RunOf(ModuleOf(server.Server.Game)!.Id).Status=="idle"&&
-        (server.Link is not null||DeveloperServerState(server)?.LoginMethod=="password");
 
     private void OnTrayCommand(string command)
     {
@@ -794,7 +603,7 @@ internal sealed partial class LauncherApp
     // alive until its cleanup is done.
     private void Exit()
     {
-        if(operation is not null||runs.Values.Any(run=>run.Status!="idle"))
+        if(GamesBusy)
         {
             closing=true;
             window.Minimize();
@@ -806,7 +615,7 @@ internal sealed partial class LauncherApp
 
     private void TryClose()
     {
-        if(closing&&operation is null&&runs.Values.All(run=>run.Status=="idle"))Shutdown();
+        if(closing&&!GamesBusy)Shutdown();
     }
 
     private void Shutdown()
@@ -830,8 +639,8 @@ internal sealed partial class LauncherApp
         window.Post(JsonSerializer.Serialize(state,LauncherJson.Default.UiState));
     }
 
-    // The game name Momoko reports for the server, the module id when unknown.
-    private string TitleOf(MomokoLaunchApp server)=>string.IsNullOrWhiteSpace(server.Server.GameName)?ModuleOf(server.Server.Game)!.Id:server.Server.GameName!;
+    // The game name Momoko reports for the server, the game id when unknown.
+    private static string TitleOf(MomokoLaunchServer server)=>string.IsNullOrWhiteSpace(server.Server.GameName)?server.Server.Game:server.Server.GameName!;
 
     private static string Initial(string name)=>string.IsNullOrEmpty(name)?"?":char.ToUpperInvariant(name[0]).ToString();
 
@@ -841,31 +650,4 @@ internal sealed partial class LauncherApp
 
     private static string LocalTime(DateTimeOffset? value)=>value is {} time&&time.Year>1970
         ?time.ToLocalTime().ToString("yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture):"";
-
-    private UiServer ServerState(MomokoLaunchApp server)
-    {
-        var module=ModuleOf(server.Server.Game)!;
-        var game=settings.Game(module.Id);
-        var executable=game.Executable??module.DefaultExecutable;
-        var valid=true;
-        try{module.ValidateExecutable(executable);}catch(Exception){valid=false;}
-        var run=RunOf(module.Id);
-        var status=run.Status=="idle"||run.AppId is null||run.AppId==server.AppId?run.Status:"busy";
-        UiLocalization? localization=null;
-        if(module.SupportsLocalization)
-        {
-            var package=module.Localization;
-            localization=new UiLocalization(game.Localization&&package is not null,package is null?null:
-                new UiPackage(package.Source,package.Version,package.Files,package.ImportedAt.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)));
-        }
-        var link=server.Link;
-        var background=MediaCache.Local(server.Background);
-        return new UiServer(server.AppId,server.Server.Name,module.Id,TitleOf(server),
-            MediaCache.Local(server.Icon)??"",background??"",MediaCache.IsVideo(background),server.Server.State,server.Server.Online,
-            link is null?null:new UiPlayer(link.PlayerId,link.DisplayId??"",link.Nickname??"",link.Account??"",link.Level,
-                link.Method??"",LocalDate(link.LinkedAt),LocalTime(link.LastSeenAt)),
-            server.Bindable,server.BlockReason??"",status,new UiExecutable(executable,valid,module.ExecutableName),localization,
-            module.SupportsFreeResolution?game.FreeResolution:null,
-            DeveloperEndpointsState(server),DeveloperServerState(server));
-    }
 }

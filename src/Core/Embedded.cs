@@ -1,7 +1,7 @@
 namespace Momoko.Launcher.Core;
 
 // Files compiled into the executable as embedded resources (MomokoLauncher.csproj):
-// ui/** , games/<game>/version.dll and THIRD_PARTY.md (served as ui/THIRD_PARTY.md).
+// ui/** and THIRD_PARTY.md (served as ui/THIRD_PARTY.md).
 // Logical names use forward slashes, e.g. "ui/index.html".
 internal static class Embedded
 {
@@ -13,6 +13,4 @@ internal static class Embedded
         stream.ReadExactly(data);
         return data;
     }
-
-    public static byte[] Require(string name)=>Read(name)??throw new FileNotFoundException("启动器缺少内置文件："+name,name);
 }
