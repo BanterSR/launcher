@@ -46,15 +46,6 @@ internal sealed class HookStore(MomokoClient momoko)
         }
     }
 
-    // 开发版的本地包：不加密的 .mhook。
-    public static HookPackage ReadLocal(string path)
-    {
-        var info=new FileInfo(path);
-        if(!info.Exists)throw new FileNotFoundException("找不到本地启动组件："+path,path);
-        if(info.Length>HookPackage.MaxSize)throw new InvalidDataException("本地启动组件超过 128 MB："+path);
-        return HookPackage.Read("local",File.ReadAllBytes(path));
-    }
-
     private async Task<byte[]> SealedAsync(string access,string serverId,string game,MomokoLaunchHook info,CancellationToken cancellation)
     {
         if(info.Size<=Overhead||info.Size>HookPackage.MaxSize+Overhead)throw new InvalidDataException("Momoko 发来的启动组件大小无效。");

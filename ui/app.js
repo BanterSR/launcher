@@ -94,10 +94,11 @@
       default: return ['', '状态未知'];
     }
   };
-  // Why the passport cannot use a server (access other than ok).
-  const accessText = (access) => ({
+  // Why the passport cannot use a server (access other than ok); a banned passport sees until when and why.
+  const accessText = (server) => server.access === 'banned' ? server.ban : ({
     no_access: '这台服务器要接受邀请才能玩。在通行证网页输入邀请码后回来刷新。'
-  }[access] || '这台服务器暂时无法启动，请稍后再试。');
+  }[server.access] || '这台服务器暂时无法启动，请稍后再试。');
+  const accessTitle = (access) => ({ no_access: '要接受邀请才能玩', banned: '你被禁止使用这台服务器' }[access] || '暂时无法启动');
   const avatar = (account, large) => {
     const cls = large ? 'avatar large' : 'avatar';
     if (account && account.avatar) return `<span class="${cls}"><img src="${esc(account.avatar)}" alt=""></span>`;
@@ -235,15 +236,14 @@
     } else if (!canLaunch) {
       const buttons = server.access === 'no_access'
         ? '<div class="buttons"><button type="button" class="btn accent" data-send="open.invite">输入邀请码</button></div>' : '';
-      card = `<div class="card"><span class="stack"><span class="title">${server.access === 'no_access' ? '要接受邀请才能玩' : '暂时无法启动'}</span>
-        <span class="body">${esc(accessText(server.access))}</span></span>${buttons}</div>`;
+      card = `<div class="card"><span class="stack"><span class="title">${accessTitle(server.access)}</span>
+        <span class="body">${esc(accessText(server))}</span></span>${buttons}</div>`;
     } else if (hook.state === 'loading') {
       card = '<div class="card row" role="status"><span class="spinner" aria-hidden="true"></span><span class="stack"><span class="title">正在准备</span><span class="body">正在准备这个游戏的启动组件…</span></span></div>';
     } else if (hook.state !== 'ready') {
       let buttons = '';
       if (hook.state === 'failed') buttons = `<div class="buttons"><button type="button" class="btn accent" data-send="hook.retry" data-game="${esc(server.game)}">重试</button></div>`;
-      else if (hook.state === 'outdated' && newer()) buttons = '<div class="buttons"><button type="button" class="btn accent" data-action="ui.update">更新启动器</button></div>';
-      const title = { unsupported: '暂不支持', outdated: '需要更新启动器', behind: '还没适配', locked: '要接受邀请才能玩' }[hook.state] || '无法准备启动';
+      const title = { unsupported: '暂不支持', locked: '要接受邀请才能玩' }[hook.state] || '无法准备启动';
       card = `<div class="card"><span class="stack"><span class="title">${title}</span><span class="body">${esc(hook.message || '')}</span></span>${buttons}</div>`;
     } else if (!setup.executable.valid) {
       card = `<div class="card row"><span class="beacon warn" aria-hidden="true"></span><span class="stack"><span class="title">没有找到游戏程序</span>
@@ -328,8 +328,32 @@
       return `<div class="item input-row"><label for="${id}">${esc(item.label)}</label>
         <input id="${id}" class="field" spellcheck="false" value="${esc(item.value)}"${attr('disabled', running)} data-change="game.setting" data-key="value" ${data}></div>`;
     }
-    return `<div class="item"><span class="label"><span>${esc(item.label)}</span>${item.hint ? `<small>${esc(item.hint)}</small>` : ''}</span>
-      <button type="button" class="btn" data-send="game.import" ${data}${attr('disabled', running)}>${esc(item.button)}</button></div>`;
+    const hint = item.hint ? `<small>${esc(item.hint)}</small>` : '';
+    // A folder or file is chosen with the system dialog (game.pick); clearing sends an empty value.
+    if (item.type === 'folder' || item.type === 'file') {
+      const path = item.value || '';
+      const shown = path ? `<small class="mono" title="${esc(path)}">${esc(path)}</small>` : '<small>未选择</small>';
+      const missing = item.missing ? `<small class="bad">${item.type === 'folder' ? '这个文件夹' : '这个文件'}已经不在了，请重新选择。</small>` : '';
+      const clear = path ? `<button type="button" class="btn" data-send="game.setting" data-value="" ${data}${attr('disabled', running)}>清除</button>` : '';
+      return `<div class="item"><span class="label"><span>${esc(item.label)}</span>${hint}${shown}${missing}</span>${clear}
+        <button type="button" class="btn" data-send="game.pick" ${data}${attr('disabled', running)}>${path ? '更改' : '选择'}</button></div>`;
+    }
+    if (item.type === 'select') {
+      const options = (item.options || []).map((option) =>
+        `<option value="${esc(option.value)}"${attr('selected', option.value === item.value)}>${esc(option.label)}</option>`).join('');
+      return `<div class="item"><label class="label" for="${id}"><span>${esc(item.label)}</span>${hint}</label>
+        <select id="${id}" class="field choice"${attr('disabled', running)} data-change="game.setting" data-key="value" ${data}>${options}</select></div>`;
+    }
+    if (item.type === 'number') {
+      return `<div class="item"><label class="label" for="${id}"><span>${esc(item.label)}</span>${hint}</label>
+        <input id="${id}" class="field number" type="number" min="${esc(item.min)}" max="${esc(item.max)}" step="${esc(item.step)}" value="${esc(item.value)}"${attr('disabled', running)} data-change="game.setting" data-key="value" ${data}></div>`;
+    }
+    if (item.type === 'import') {
+      return `<div class="item"><span class="label"><span>${esc(item.label)}</span>${hint}</span>
+        <button type="button" class="btn" data-send="game.import" ${data}${attr('disabled', running)}>${esc(item.button)}</button></div>`;
+    }
+    // A control from a newer launcher: the host only sends its label and why it cannot be set here.
+    return `<div class="item"><span class="label"><span>${esc(item.label)}</span>${hint}</span></div>`;
   }
 
   function gameSections(server) {
@@ -360,11 +384,23 @@
     return list.concat(ext.game.map((fn) => fn(server, state)));
   }
 
+  // Every game in the rail gets a tab, once (rail order): settings belong to the game, not to one of its servers.
+  // The selected server stands for its game so its developer panels show; other games use their first server.
+  function settingsGames(server) {
+    const list = [];
+    for (const item of state.servers || []) {
+      if (!list.some((entry) => entry.game === item.game)) list.push(server && server.game === item.game ? server : item);
+    }
+    return list;
+  }
+
   function settingsView(server) {
-    const tab = ui.settings === 'game' && server ? 'game' : 'general';
-    const tabs = [`<button type="button" role="tab" aria-selected="${tab === 'general'}" data-action="ui.settings" data-tab="general">通用</button>`];
-    if (server) tabs.push(`<button type="button" role="tab" aria-selected="${tab === 'game'}" data-action="ui.settings" data-tab="game">${esc(server.title)}</button>`);
-    const sections = tab === 'game' ? gameSections(server) : generalSections();
+    const games = settingsGames(server);
+    const game = games.find((item) => ui.settings === 'game:' + item.game) || null;
+    const tab = game ? ui.settings : 'general';
+    const tabs = [`<button type="button" role="tab" aria-selected="${tab === 'general'}" data-action="ui.settings" data-tab="general">通用</button>`]
+      .concat(games.map((item) => `<button type="button" role="tab" aria-selected="${tab === 'game:' + item.game}" data-action="ui.settings" data-tab="game:${esc(item.game)}">${esc(item.title)}</button>`));
+    const sections = game ? gameSections(game) : generalSections();
     let content;
     if (ext.wide) {
       const columns = [[], []];
@@ -377,7 +413,7 @@
       <div class="head"><h2 id="settings-title">设置${ext.badge}</h2><span class="grow"></span>
         <button type="button" class="close" data-action="ui.close" aria-label="关闭设置">${icons.close}</button></div>
       <div class="tabs"><div class="seg" role="tablist" aria-label="设置分类">${tabs.join('')}</div></div>
-      <div class="content" data-scroll="settings-${tab}">${content}</div>
+      <div class="content" data-scroll="settings-${esc(tab)}">${content}</div>
       <div class="foot">${esc(ext.foot || '更改会自动保存')}</div></div></div>`;
   }
 
@@ -539,7 +575,13 @@
   }
 
   const actions = {
-    'ui.settings': (el) => { ui.settings = el.dataset.tab || 'general'; render(); },
+    // data-tab "game" opens the selected server's game.
+    'ui.settings': (el) => {
+      const tab = el.dataset.tab || 'general';
+      const server = tab === 'game' && state ? current() : null;
+      ui.settings = tab === 'game' ? (server ? 'game:' + server.game : 'general') : tab;
+      render();
+    },
     'ui.close': closeOverlay,
     'ui.logout': () => { ui.dialog = { kind: 'logout' }; render(); },
     'ui.licenses': () => {

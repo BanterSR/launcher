@@ -165,6 +165,7 @@ internal class MomokoException(HttpStatusCode status,string code,string message)
         "PASSPORT_GAME_ACCOUNT_REQUIRED"=>"还没有绑定这台服务器的游戏账号。",
         "PASSPORT_SERVER_NOT_FOUND"=>"这台游戏服务器已不存在。",
         "PASSPORT_LAUNCH_NO_ACCESS"=>"这台服务器要接受邀请才能玩。",
+        "PASSPORT_LAUNCH_BANNED"=>"你被禁止使用这台服务器。",
         "PASSPORT_SERVER_NOT_BINDABLE"=>"这台服务器暂不开放绑定。",
         "PASSPORT_BIND_UNSUPPORTED"=>"这台服务器不支持绑定游戏账号。",
         "PASSPORT_ALREADY_LINKED"=>"这台服务器上已经绑定了游戏账号。",
@@ -203,9 +204,12 @@ internal sealed record MomokoServerBrief(string Id,string Game,string? GameName,
 // ticket login); null until then.
 internal sealed record MomokoGameAccount(string PlayerId,string? DisplayId,string? Account,string? Nickname,int Level,string? AvatarAsset);
 internal sealed record MomokoEndpoints(string Sdk,string Game,string Resource);
-// Access: ok, or no_access (invite-only server and no accepted invite). Ready: the server can be launched now.
+// Access: ok, no_access (invite-only server and no accepted invite) or banned (the passport is banned from the server,
+// see Ban). Ready: the server can be launched now.
 internal sealed record MomokoLaunchServer(MomokoServerBrief Server,MomokoEndpoints Endpoints,MomokoGameAccount? Account,string? Access,bool Ready,
-    DateTimeOffset? LastLaunchAt);
+    DateTimeOffset? LastLaunchAt,MomokoBan? Ban);
+// The passport's ban on a server: Until is null for a permanent ban; Reason is shown to the player.
+internal sealed record MomokoBan(DateTimeOffset? Until,string? Reason);
 internal sealed record MomokoLaunchServers(MomokoLaunchServer[] Servers);
 internal sealed record MomokoTicket(string Ticket,long ExpiresIn);
 // Sha256: lowercase hex of the encrypted package; PublicKey: the version's RSA public key (PKIX DER, base64).

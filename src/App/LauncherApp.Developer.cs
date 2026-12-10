@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Momoko.Launcher.Core;
 using Momoko.Launcher.Games;
+using Momoko.Launcher.Hooks;
 using Momoko.Launcher.Host;
 using Momoko.Launcher.Services;
 
@@ -10,7 +11,9 @@ namespace Momoko.Launcher.App;
 // Developer-build features. They are compiled only with the DEV symbol
 // (dotnet publish -p:Edition=Dev); the user build gets the fixed behaviour in
 // the #else branch: the built-in Momoko, server origins from Momoko, passport
-// login only, Hook packages from Momoko, no extra arguments. Game settings
+// login only, Hook packages from Momoko, no extra arguments. The developer
+// build uses a Hook package dragged onto the window (Hooks.LocalHooks) instead
+// of Momoko's and shows each package's details. Game settings
 // marked developer in game.json (client console, GM panel, ...) are shown by
 // the generic settings panel and use their defaults in the user build.
 internal sealed partial class LauncherApp
@@ -87,24 +90,46 @@ internal sealed partial class LauncherApp
                     Publish();
                 });
                 return true;
-            // 本地启动组件：不加密的 .mhook，留空用 Momoko 的。
-            case "dev.hook":
+            // 拖进窗口的启动组件：按包头里的游戏存下并换上，游戏运行中不换。
+            case "dev.hookDrop":
+                Guard(()=>
+                {
+                    var name=Text(root,"name");
+                    byte[] data;
+                    try{data=Convert.FromBase64String(Text(root,"data"));}
+                    catch(FormatException){throw new InvalidDataException(name+" 读不出来。");}
+                    var game=HookPackage.Read(HookPackage.LocalId,data).Game;
+                    if(games.TryGetValue(game,out var running)&&running.Status!="idle")
+                        throw new InvalidOperationException($"{GameTitle(game)} 正在运行，退出游戏后再更新启动组件。");
+                    var saved=LocalHooks.Save(data);
+                    var state=GameOf(game);
+                    state.Local=saved;
+                    LauncherLog.Ok($"[{game}] 已换上拖入的启动组件 {name}：{saved.Package.Version}（{saved.Size} 字节，SHA-256 {saved.Sha256}）");
+                    Accept(state,saved.Package);
+                    if(state.Hook=="ready")Toast("ok",$"{GameTitle(game)} 的启动组件已更新为 {saved.Package.Version}");
+                    else Toast("error",$"{GameTitle(game)} 的启动组件已换上，但不能用：{HookMessage(state)}");
+                    if(!apps.Any(app=>app.Server.Game==game))LauncherLog.Warn($"[{game}] Momoko 里还没有这个游戏的服务器，包已存下，有服务器后直接用它。");
+                    Publish();
+                });
+                return true;
+            // 移除拖入的启动组件，改用 Momoko 下发的。
+            case "dev.hookRemove":
             {
                 var game=Text(root,"game");
                 if(game.Length==0||GameOf(game).Status!="idle")return true;
                 Guard(()=>
                 {
-                    var value=Text(root,"value").Trim().Trim('"');
-                    if(value.Length==0)settings.Developer.Hooks.Remove(game);
-                    else settings.Developer.Hooks[game]=Path.GetFullPath(value);
-                    SaveSettings();
-                    LauncherLog.Write($"[{game}] 启动组件来源："+(value.Length==0?"Momoko":settings.Developer.Hooks[game]));
+                    LocalHooks.Remove(game);
+                    LauncherLog.Write($"[{game}] 已移除拖入的启动组件，改用 Momoko 下发的。");
                 });
                 var state=GameOf(game);
-                state.Package=null;state.Description=null;state.Hook="loading";state.HookError=null;
+                state.Package=null;state.Description=null;state.Local=null;state.Hook="loading";state.HookError=null;
                 Run(()=>LoadHookAsync(game));
                 return true;
             }
+            case "dev.hookFolder":
+                HostWindow.OpenFolder(AppPaths.DevHooks);
+                return true;
             case "dev.args":
                 settings.Developer.Arguments=Text(root,"value");
                 SaveSettings();Publish();
@@ -137,7 +162,17 @@ internal sealed partial class LauncherApp
         return new GameEndpoints(server.Sdk??endpoints.Sdk,server.Game??endpoints.Game,server.Resource??endpoints.Resource);
     }
 
-    private string? DeveloperHook(string game)=>settings.Developer.Hooks.TryGetValue(game,out var path)&&path.Length>0?path:null;
+    // 这个游戏拖入的本地包（每次重新读文件，内容没变时仍给原来的包）；没有时为 null，用 Momoko 下发的。
+    private static HookPackage? DeveloperHook(GameState game)
+    {
+        var local=LocalHooks.Read(game.Id);
+        if(local is null){game.Local=null;return null;}
+        if(game.Local?.Sha256==local.Sha256&&game.Package?.Id==HookPackage.LocalId)return game.Package;
+        game.Local=local;
+        return local.Package;
+    }
+
+    private string GameTitle(string game)=>apps.FirstOrDefault(app=>app.Server.Game==game) is {} server?TitleOf(server):game;
 
     // 这台服务器的登录方式设为“账号密码（测试）”：启动器登录的游戏用保存的账号密码登录 SDK，
     // 在游戏内登录的游戏不接管登录，由游戏自己的 SDK 弹窗输入账号密码。两种都不经过 Momoko。
@@ -174,7 +209,23 @@ internal sealed partial class LauncherApp
             catch(Exception error){LauncherLog.Warn("读取测试账号失败："+error.Message);}
         }
         return new UiDeveloperServer(developer?.LoginMethod??"passport",developer?.Account??"",saved,game.Description?.Endpoints??["sdk"],
-            DeveloperHook(game.Id)??"",game.Package?.Version??"");
+            HookState(game));
+    }
+
+    // 开发面板里这个游戏启动组件的详情。
+    private static UiDeveloperHook HookState(GameState game)
+    {
+        var package=game.Package;
+        if(package is null)return new UiDeveloperHook("","","","",0,"","",[],"","","",[],0,0);
+        var local=package.Id==HookPackage.LocalId?game.Local:null;
+        var description=game.Description;
+        return new UiDeveloperHook(local is null?"momoko":"local",package.Version,package.Id,package.Client,
+            local?.Size??package.Files.Sum(file=>(long)file.Data.Length),local?.Sha256??"",
+            local?.SavedAt.ToString("yyyy-MM-dd HH:mm:ss",CultureInfo.InvariantCulture)??"",
+            package.Files.Select(file=>new UiHookFile(file.Name,file.Data.Length)).ToArray(),
+            description?.SignIn??"",description is null?"":description.Inject.Method+" · "+description.Inject.File,
+            description?.Executable.Name??"",description?.Endpoints??[],description?.Settings.Length??0,
+            description?.Settings.Count(item=>item.Developer)??0);
     }
 
     private IReadOnlyList<string> LaunchArguments()=>settings.Developer.Arguments.Split(' ',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
@@ -183,7 +234,7 @@ internal sealed partial class LauncherApp
     private static void AttachDeveloperLog(){}
     private static bool OnDeveloperMessage(string type,JsonElement root)=>false;
     private static GameEndpoints DeveloperEndpoints(string id,GameEndpoints endpoints)=>endpoints;
-    private static string? DeveloperHook(string game)=>null;
+    private static HookPackage? DeveloperHook(GameState game)=>null;
     private static bool DeveloperPasswordLogin(MomokoLaunchServer server)=>false;
     private static Task<SdkSession?> DeveloperSessionAsync(MomokoLaunchServer server,GameEndpoints endpoints,CancellationToken cancellation)
         =>Task.FromResult<SdkSession?>(null);

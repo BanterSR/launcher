@@ -38,3 +38,22 @@
 .dev-credentials .item.input-row .btn{height:32px}
 .sheet.wide .item.input-row label{width:70px}
 .dev-login{margin-top:14px;padding-top:12px;border-top:1px solid var(--line,rgba(255,255,255,.08));text-align:left}
+
+.dev-endpoints .v.bad,.dev-kv .v.bad{color:var(--danger)}
+.dev-kv{display:grid;grid-template-columns:64px minmax(0,1fr);row-gap:2px;column-gap:10px;padding:10px 12px;border-radius:12px;background:var(--well);
+  font-size:12px;line-height:1.7}
+.dev-kv .k{color:var(--text3)}
+.dev-kv .v{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:11.5px;-webkit-user-select:text;user-select:text}
+.dev-kv .v.changed{color:var(--dev-text)}
+.dev-kv .v.ok{color:var(--ok)}
+.dev-files{margin:8px 0 0;padding:8px 12px;list-style:none;border-radius:12px;background:var(--well);font-family:var(--font-mono);font-size:11.5px;line-height:1.7}
+.dev-files li{display:flex;justify-content:space-between;gap:12px;color:var(--text2)}
+.dev-files li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-files li span:last-child{flex:none;color:var(--text3)}
+.dev-hook-actions{display:flex;gap:8px;margin:10px 0 6px}
+.dev-drop{position:fixed;inset:0;z-index:200;display:grid;place-items:center;background:rgba(0,0,0,.38);backdrop-filter:blur(6px);pointer-events:none}
+.dev-drop[hidden]{display:none}
+.dev-drop-box{display:flex;flex-direction:column;align-items:center;gap:6px;padding:28px 44px;border-radius:20px;border:2px dashed var(--dev-text);
+  background:var(--panel);color:var(--text);font-size:13px}
+.dev-drop-box b{font-size:16px;color:var(--dev-text)}
+.dev-drop-box span{color:var(--text3)}

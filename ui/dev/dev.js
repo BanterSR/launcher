@@ -1,7 +1,8 @@
 'use strict';
 // Developer build only (copied into dist\dev, never into the user build).
-// Adds the run log, per-server endpoint overrides, test password login, a
-// local Hook package per game and launch arguments on top of ui/app.js. Game
+// Adds the run log, per-server endpoint overrides, test password login, Hook
+// packages dragged onto the window (with each game's package details) and
+// launch arguments on top of ui/app.js. Game
 // settings marked developer in game.json (client console, GM panel, ...) are
 // rendered by app.js.
 (() => {
@@ -64,8 +65,9 @@
     const overridden = (key) => endpoints[key] !== endpoints[ENDPOINTS[key].momoko];
     const rows = usedEndpoints(server).map((key) =>
       `<span class="k">${ENDPOINTS[key].short}</span><span class="v${overridden(key) ? ' changed' : ''}" title="${esc(endpoints[key])}">${esc(endpoints[key] || '官方')}</span>`).join('');
-    const hook = server.developer || {};
-    const source = `<span class="k">组件</span><span class="v${hook.hook ? ' changed' : ''}" title="${esc(hook.hook || 'Momoko')}">${esc((hook.hook ? '本地 · ' : '') + (hook.hookVersion || '—'))}</span>`;
+    const hook = (server.developer && server.developer.hook) || {};
+    const hookText = hook.source ? `${hook.source === 'local' ? '本地' : 'Momoko'} · ${hook.version}` : '没有 · 拖入 .mhook';
+    const source = `<span class="k">组件</span><span class="v${hook.source === 'local' ? ' changed' : ''}${server.hook && server.hook.state !== 'ready' ? ' bad' : ''}" title="${esc(hookText)}">${esc(hookText)}</span>`;
     // The game's toggles (game.json), quick to flip before a launch.
     const toggles = (setup ? setup.settings : []).filter((item) => item.type === 'toggle').map((item) => {
       const id = `dev-quick-${esc(item.id)}`;
@@ -80,6 +82,84 @@
       ${toggles}
       <div class="buttons">${launcher ? `<button type="button" class="btn" data-send="dev.loginOnly" data-id="${esc(server.id)}"${attr('disabled', !idle || !setup || (!server.player && method !== 'password'))}>仅登录</button>
         ` : ''}<button type="button" class="btn" data-send="dev.cancel"${attr('disabled', server.status !== 'launching')}>取消操作</button></div></div>`;
+  }
+
+  // ---------- Hook package ----------
+  const HOOK_STATES = { loading: '读取中', ready: '可用', unsupported: 'Momoko 上没有',
+    locked: '没有能玩的服务器', failed: '出错' };
+  const SIGN_IN = { launcher: '启动器登录', game: '游戏内登录' };
+  const bytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(2)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
+
+  function hookSection(server, h) {
+    const state = server.hook || {};
+    const local = h.source === 'local';
+    const kv = (k, v, cls) => `<span class="k">${k}</span><span class="v${cls ? ' ' + cls : ''}" title="${esc(v)}">${esc(v || '—')}</span>`;
+    const status = (HOOK_STATES[state.state] || state.state || '—') + (state.message ? ` · ${state.message}` : '');
+    const rows = [
+      kv('来源', local ? '拖入的本地包' : h.source === 'momoko' ? 'Momoko 下发' : '没有', local ? 'changed' : ''),
+      kv('状态', status, state.state === 'ready' ? 'ok' : state.state === 'loading' ? '' : 'bad'),
+      h.source ? kv('版本', h.version) : '',
+      h.source === 'momoko' ? kv('版本 ID', h.id) : '',
+      h.source ? kv('游戏版本', h.client) : '',
+      h.executable ? kv('游戏程序', h.executable) : '',
+      h.signIn ? kv('登录', SIGN_IN[h.signIn] || h.signIn) : '',
+      h.inject ? kv('注入', h.inject) : '',
+      h.endpoints && h.endpoints.length ? kv('地址', h.endpoints.join(' · ')) : '',
+      h.executable ? kv('设置项', `${h.settings} 项（开发项 ${h.developerSettings}）`) : '',
+      h.source ? kv('大小', bytes(h.size)) : '',
+      h.sha256 ? kv('SHA-256', h.sha256) : '',
+      h.savedAt ? kv('拖入时间', h.savedAt) : ''
+    ].join('');
+    const files = (h.files || []).map((f) => `<li><span>${esc(f.name)}</span><span>${bytes(f.size)}</span></li>`).join('');
+    const remove = local ? `<button type="button" class="btn small" data-send="dev.hookRemove" data-game="${esc(server.game)}"${attr('disabled', server.status !== 'idle')}>改用 Momoko 下发的</button>` : '';
+    return section('启动组件', `<div class="dev-kv">${rows}</div>${files ? `<ul class="dev-files">${files}</ul>` : ''}
+      <div class="dev-hook-actions">${remove}<button type="button" class="btn small" data-send="dev.hookFolder">打开本地包目录</button></div>
+      <p class="dev-note">把 .mhook（各游戏 windows-hook 的 pack.cmd 产出）拖到启动器窗口任意位置，就按包里的游戏换上，下次开始游戏直接用；有本地包时代替 Momoko 下发的。游戏运行中不能换。</p>`, true);
+  }
+
+  // Dropping .mhook files anywhere on the window replaces each one's game package (dev.hookDrop).
+  const drop = document.createElement('div');
+  drop.className = 'dev-drop';
+  drop.hidden = true;
+  drop.innerHTML = '<div class="dev-drop-box"><b>松开以更新启动组件</b><span>.mhook 按包里的游戏换上</span></div>';
+  document.body.appendChild(drop);
+  let dragDepth = 0;
+  const carriesFiles = (event) => !!event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('Files');
+  window.addEventListener('dragenter', (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    dragDepth++;
+    drop.hidden = false;
+  });
+  window.addEventListener('dragover', (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', (event) => {
+    if (!carriesFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) drop.hidden = true;
+  });
+  window.addEventListener('drop', (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    drop.hidden = true;
+    const files = Array.from(event.dataTransfer.files || []);
+    const hooks = files.filter((file) => /\.mhook$/i.test(file.name));
+    if (!hooks.length) { L.toast('error', '只能拖入启动组件（.mhook）。'); return; }
+    hooks.forEach(uploadHook);
+  });
+  function uploadHook(file) {
+    if (file.size > 128 * 1024 * 1024) { L.toast('error', `${file.name} 超过 128 MB。`); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result);
+      send('dev.hookDrop', { name: file.name, data: url.slice(url.indexOf(',') + 1) });
+    };
+    reader.onerror = () => L.toast('error', `${file.name} 读不出来。`);
+    reader.readAsDataURL(file);
   }
 
   // ---------- settings ----------
@@ -113,7 +193,7 @@
     const servers = section('服务器', `<div class="group">${inputs}</div>
       <p class="dev-note">留空使用 Momoko 下发的地址。</p>`, true);
 
-    const developer = server.developer || { loginMethod: 'passport', account: '', passwordSaved: false, hook: '', hookVersion: '' };
+    const developer = server.developer || { loginMethod: 'passport', account: '', passwordSaved: false, hook: {} };
     const password = developer.loginMethod === 'password';
     // A game that signs in on its own login screen has no saved credentials: the game's SDK panel asks for them.
     const launcher = !server.setup || server.setup.login === 'launcher';
@@ -130,8 +210,7 @@
         : (password ? '启动器不接管登录，在游戏的 SDK 登录弹窗输入账号密码，不经过 Momoko。只有以 -tags dev 编译的游戏服务器提供这个入口。' : '在游戏的登录界面登录，浏览器授权后由启动器申请启动票据，再换取游戏会话。')}</p>`, true);
 
     const dev = state.developer || {};
-    const hook = section('启动组件', `<div class="group">${inputRow('dev-hook', '本地包', developer.hook, 'Momoko 下发', `data-change="dev.hook" data-game="${esc(server.game)}"`)}</div>
-      <p class="dev-note">填不加密的 .mhook（这个游戏 windows-hook 的 pack.cmd 产出）就用本地包，每次开始游戏重新读取；留空用 Momoko 下发的。当前版本：${esc(developer.hookVersion || '—')}</p>`, true);
+    const hook = hookSection(server, developer.hook || {});
     const debug = section('调试', `<div class="group">${inputRow('dev-args', '启动参数', dev.arguments, '空格分隔', 'data-change="dev.args"')}</div>`, true);
     return servers + login + hook + debug;
   }

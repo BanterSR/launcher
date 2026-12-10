@@ -22,7 +22,7 @@ namespace Momoko.Launcher.Games;
 //   MOMOKO_CLEANUP           清理清单：DLL 把游戏退出后要删的文件写进去，一行一个绝对路径（GameSession）
 //   MOMOKO_PIPE              游戏通道的管道名（GamePipe），没有通道时不设
 //   MOMOKO_SESSION_<字段>    signIn 为 launcher 时游戏服务器登录回包的顶层字段，字段名转成大写加下划线（idToken → ID_TOKEN）
-//   MOMOKO_SETTING_<ID>      设置项的值，ID 为大写：开关 1 / 0，文本原样（空的不设）
+//   MOMOKO_SETTING_<ID>      设置项的值，ID 为大写：开关 1 / 0，数字为十进制，文本、文件夹、文件、下拉原样（空的不设）
 //   MOMOKO_IMPORT_<ID>       已导入的 import 项的目录
 internal static partial class GameLauncher
 {

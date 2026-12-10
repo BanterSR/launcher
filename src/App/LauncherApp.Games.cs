@@ -15,10 +15,14 @@ internal sealed partial class LauncherApp
     private sealed class GameState(string id)
     {
         public string Id { get; }=id;
-        // loading、ready、unsupported、outdated、behind、locked、failed（UiHook）
+        // loading、ready、unsupported、locked、failed（UiHook）
         public string Hook="loading";
         public string? HookError;
         public HookPackage? Package;
+#if DEV
+        // 开发版：Package 是拖入的本地包时，它的文件信息。
+        public LocalHooks.Loaded? Local;
+#endif
         // 只在 Hook 为 ready 时有。
         public GameDescription? Description;
         public bool Loading;
@@ -43,14 +47,30 @@ internal sealed partial class LauncherApp
     private MomokoLaunchServer Server(string id)=>apps.FirstOrDefault(app=>app.Server.Id==id)
         ?? throw new InvalidOperationException("找不到这台游戏服务器，请刷新列表。");
 
-    // 通行证能不能用这台服务器：仅邀请、又没接受过邀请时不能申请启动票据，也取不到 Hook 包。
+    // 通行证能不能用这台服务器：仅邀请、又没接受过邀请，或被封禁时不能申请启动票据，也取不到 Hook 包。
     private static void RequireAccess(MomokoLaunchServer server)
     {
         if(server.Access=="no_access")throw new InvalidOperationException("这台服务器要接受邀请才能玩，请先在通行证网页输入邀请码。");
+        if(server.Access=="banned")throw new InvalidOperationException(BanText(server.Ban));
     }
 
-    // 玩家看到的能否启动：没权限 no_access，服务器还没准备好 unavailable（不说缺什么），否则 ok。
-    private static string AccessOf(MomokoLaunchServer server)=>server.Access is "no_access"?"no_access":server.Ready?"ok":"unavailable";
+    // 封禁的说明：到什么时候（或永久）与原因；Momoko 在 access 为 banned 时总给出 ban。
+    private static string BanText(MomokoBan? ban)
+    {
+        if(ban is null)return "你被禁止使用这台服务器。";
+        var text=ban.Until is {} until?$"你被禁止使用这台服务器，到 {until.ToLocalTime():yyyy-MM-dd HH:mm} 解除。":"你被永久禁止使用这台服务器。";
+        return string.IsNullOrWhiteSpace(ban.Reason)?text:$"{text}原因：{ban.Reason}";
+    }
+
+    // 玩家看到的能否启动：没加入 no_access，被封禁 banned，能用但服务器还没准备好 unavailable（不说缺什么），能用且准备好 ok；
+    // 不认识的 access 不能启动。
+    private static string AccessOf(MomokoLaunchServer server)=>server.Access switch
+    {
+        "ok"=>server.Ready?"ok":"unavailable",
+        "no_access"=>"no_access",
+        "banned"=>"banned",
+        _=>"unavailable",
+    };
 
     private GameEndpoints EndpointsOf(MomokoLaunchServer server)=>
         DeveloperEndpoints(server.Server.Id,new GameEndpoints(server.Endpoints.Sdk,server.Endpoints.Game,server.Endpoints.Resource));
@@ -85,9 +105,9 @@ internal sealed partial class LauncherApp
         Publish();
         try
         {
-            if(DeveloperHook(id) is {} local)
+            if(DeveloperHook(game) is {} local)
             {
-                Accept(game,HookStore.ReadLocal(local));
+                if(local!=game.Package)Accept(game,local);
                 return;
             }
             var server=HookServer(id);
@@ -122,50 +142,41 @@ internal sealed partial class LauncherApp
     // 取 Hook 包用的服务器：能玩的那些里，选中的优先。
     private MomokoLaunchServer? HookServer(string game)
     {
-        var candidates=apps.Where(app=>app.Server.Game==game&&app.Access!="no_access").ToArray();
+        var candidates=apps.Where(app=>app.Server.Game==game&&app.Access=="ok").ToArray();
         return candidates.FirstOrDefault(app=>app.Server.Id==settings.Selected)??candidates.FirstOrDefault();
     }
 
-    // 解密后的包：客户端版本号与启动器一致才读 game.json。包不能用时抛出，原来的包保持不变。
+    // 解密后的包：游戏、平台相符才读 game.json（client 是包对应的游戏客户端版本，只显示）。包不能用时抛出，原来的包保持不变。
     private static void Accept(GameState game,HookPackage package)
     {
         if(package.Game!=game.Id||package.Platform!=HookContract.Platform)
             throw new InvalidDataException($"启动组件不是这个游戏的 Windows 版（{package.Game} / {package.Platform}）。");
-        if(package.Client!=HookContract.Client)
-        {
-            game.Package=package;game.Description=null;game.HookError=null;
-            game.Hook=package.Client>HookContract.Client?"outdated":"behind";
-            LauncherLog.Warn($"[{game.Id}] 启动组件 {package.Version} 对应的启动器客户端版本号是 {package.Client}，这个启动器是 {HookContract.Client}。");
-            return;
-        }
         var description=GameDescription.Read(package);
         game.Package=package;game.Description=description;game.HookError=null;
         game.Hook="ready";
-        LauncherLog.Ok($"[{game.Id}] 启动组件已就绪：{package.Version}（{package.Id}）");
+        LauncherLog.Ok($"[{game.Id}] 启动组件已就绪：{package.Version}（游戏版本 {package.Client}，{package.Id}）");
     }
 
     private static string? HookMessage(GameState game)=>game.Hook switch
     {
         "unsupported"=>"这个游戏暂不支持用启动器启动。",
-        "outdated"=>"启动器版本过旧，更新启动器后才能开始这个游戏。",
-        "behind"=>"这个游戏还没适配当前版本的启动器，请稍后再试。",
         "locked"=>"接受邀请后才能开始这个游戏。",
         "failed"=>game.HookError,
         _=>null
     };
 
-    // 每次开始游戏都重新申请密钥、在内存里解密，版本变了就换成新的；开发版的本地包每次重新读。
+    // 每次开始游戏都重新申请密钥、在内存里解密，版本变了就换成新的；开发版有拖入的本地包时用它（每次重新读）。
     private async Task<HookPackage> LaunchPackageAsync(GameState game,MomokoLaunchServer server,CancellationToken cancellation)
     {
         HookPackage package;
-        if(DeveloperHook(game.Id) is {} local)package=HookStore.ReadLocal(local);
+        if(DeveloperHook(game) is {} local)package=local;
         else
         {
-            var source=server.Access!="no_access"?server:HookServer(game.Id)
-                ?? throw new InvalidOperationException("这台服务器要接受邀请才能玩，请先在通行证网页输入邀请码。");
+            var source=server.Access=="ok"?server:HookServer(game.Id)
+                ?? throw new InvalidOperationException(server.Access=="banned"?BanText(server.Ban):"这台服务器要接受邀请才能玩，请先在通行证网页输入邀请码。");
             package=await hooks.AcquireAsync(await AccessAsync(cancellation),source.Server.Id,game.Id,null,cancellation);
         }
-        if(package.Id!=game.Package?.Id||package.Id=="local")Accept(game,package);
+        if(package!=game.Package&&(package.Id!=game.Package?.Id||package.Id==HookPackage.LocalId))Accept(game,package);
         if(game.Hook!="ready")throw new InvalidOperationException(HookMessage(game)??"启动组件不可用。");
         return package;
     }
@@ -330,18 +341,41 @@ internal sealed partial class LauncherApp
         Publish();
     }
 
-    // 保存过、类型也对就用保存的值，否则用 game.json 的默认值；用户版里开发项总是默认值。
+    // 保存过、类型与取值也对就用保存的值，否则用 game.json 的默认值；用户版里开发项总是默认值。
     private JsonElement SettingValue(string id,GameSetting item)
     {
         if(item.Developer&&!Developer)return item.Default;
         if(!settings.Game(id).Values.TryGetValue(item.Id!,out var value))return item.Default;
-        var same=item.Type=="toggle"?value.ValueKind is JsonValueKind.True or JsonValueKind.False:value.ValueKind==JsonValueKind.String;
+        var same=item.Type switch
+        {
+            "toggle"=>value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+            "number"=>value.ValueKind==JsonValueKind.Number&&item.Accepts(value.GetDouble()),
+            "select"=>value.ValueKind==JsonValueKind.String&&item.HasOption(value.GetString()!),
+            _=>value.ValueKind==JsonValueKind.String
+        };
         return same?value:item.Default;
     }
 
-    // 开关要的导入还没做时不能打开。
-    private static string? Disabled(string id,GameDescription description,GameSetting item)=>
-        item.Requires is {} requires&&GameImport.Current(id,requires) is null?"先导入"+description.Setting(requires)!.Label:null;
+    // 选过的文件夹或文件已经不在了。
+    private bool Missing(string id,GameSetting item)
+    {
+        if(item.Type is not ("folder" or "file"))return false;
+        var path=SettingValue(id,item).GetString()!;
+        return path.Length>0&&!(item.Type=="folder"?Directory.Exists(path):File.Exists(path));
+    }
+
+    // 开关要的导入还没做、要的文件夹或文件还没选或已经不在时不能打开。
+    private string? Disabled(string id,GameDescription description,GameSetting item)
+    {
+        if(item.Requires is not {} requires)return null;
+        var required=description.Setting(requires)!;
+        if(!required.Known)return "要更新启动器才能使用"+required.Label;
+        if(required.Type=="import")return GameImport.Current(id,requires) is null?"先导入"+required.Label:null;
+        if(SettingValue(id,required).GetString()!.Length==0)return "先选择"+required.Label;
+        return Missing(id,required)?required.Label+"已经不在了，请重新选择":null;
+    }
+
+    private static string NumberText(double value)=>value.ToString(CultureInfo.InvariantCulture);
 
     // 设置在开始游戏时读取，游戏运行时不能改。
     private void SetGameSetting(string id,string itemId,JsonElement value)
@@ -349,6 +383,7 @@ internal sealed partial class LauncherApp
         var game=GameOf(id);
         var description=game.Description??throw new InvalidOperationException("启动组件还没准备好，请稍后再试。");
         var item=description.Setting(itemId)??throw new InvalidOperationException("找不到这个设置项。");
+        if(!item.Known)throw new InvalidOperationException(item.Label+"要更新启动器才能设置。");
         if(item.Developer&&!Developer)return;
         if(game.Status!="idle")throw new InvalidOperationException("游戏运行中不能更改设置，请先退出游戏。");
         string shown;
@@ -362,12 +397,54 @@ internal sealed partial class LauncherApp
                 shown=value.GetString()!.Trim();
                 value=JsonSerializer.SerializeToElement(shown,LauncherJson.Default.String);
                 break;
+            case "select" when value.ValueKind==JsonValueKind.String&&item.HasOption(value.GetString()!):
+                shown=item.Options!.First(option=>option.Value==value.GetString()).Label;
+                break;
+            case "number":
+            {
+                var number=value.ValueKind switch
+                {
+                    JsonValueKind.Number=>value.GetDouble(),
+                    JsonValueKind.String when double.TryParse(value.GetString()!.Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out var parsed)=>parsed,
+                    _=>throw new InvalidOperationException(item.Label+"要填数字。")
+                };
+                if(!item.Accepts(number))
+                    throw new InvalidOperationException($"{item.Label}要在 {NumberText(item.Min!.Value)} 到 {NumberText(item.Max!.Value)} 之间"+
+                        (item.Step is {} step&&step!=1?$"，按 {NumberText(step)} 递增。":"。"));
+                value=JsonSerializer.SerializeToElement(number,LauncherJson.Default.Double);
+                shown=NumberText(number);
+                break;
+            }
+            // 文件夹与文件只能经对话框选（PickGameSetting），这里只能清除。
+            case "folder" or "file" when value.ValueKind==JsonValueKind.String&&value.GetString()!.Length==0:
+                shown="未选择";
+                break;
             default:
                 return;
         }
         settings.Game(id).Values[item.Id!]=value.Clone();
         SaveSettings();
         LauncherLog.Write($"[{id}] {item.Label}：{shown}");
+        Publish();
+    }
+
+    // 文件夹、文件设置项：系统对话框选好后保存完整路径。
+    private void PickGameSetting(string id,string itemId)
+    {
+        var game=GameOf(id);
+        var description=game.Description??throw new InvalidOperationException("启动组件还没准备好，请稍后再试。");
+        var item=description.Setting(itemId);
+        if(item?.Type is not ("folder" or "file")||(item.Developer&&!Developer))throw new InvalidOperationException("找不到这个设置项。");
+        if(game.Status!="idle")throw new InvalidOperationException("游戏运行中不能更改设置，请先退出游戏。");
+        var current=SettingValue(id,item).GetString()!;
+        var path=item.Type=="folder"
+            ?Dialogs.PickFolder(window.Handle,item.Title??item.Label!,current)
+            :Dialogs.OpenFile(window.Handle,item.File!.Title,current,item.File.Description,item.File.Pattern);
+        if(path is null)return;
+        path=Path.GetFullPath(path);
+        settings.Game(id).Values[item.Id!]=JsonSerializer.SerializeToElement(path,LauncherJson.Default.String);
+        SaveSettings();
+        LauncherLog.Write($"[{id}] {item.Label}：{path}");
         Publish();
     }
 
@@ -417,8 +494,11 @@ internal sealed partial class LauncherApp
                     if(on&&Disabled(id,description,item) is {} reason)throw new InvalidOperationException($"{item.Label}：{reason}，或在设置里关闭它。");
                     values[item.Id!]=on?"1":"0";
                     break;
-                case "text":
+                case "text" or "select" or "folder" or "file":
                     values[item.Id!]=SettingValue(id,item).GetString()??"";
+                    break;
+                case "number":
+                    values[item.Id!]=NumberText(SettingValue(id,item).GetDouble());
                     break;
                 case "import":
                     if(GameImport.Current(id,item.Id!) is not null)imports[item.Id!]=GameImport.DirectoryOf(id,item.Id!);
@@ -440,7 +520,7 @@ internal sealed partial class LauncherApp
             MediaCache.Local(server.Server.AppIcon)??"",background??"",MediaCache.IsVideo(background),server.Server.State,server.Server.Online,
             account is null?null:new UiPlayer(account.PlayerId,account.DisplayId??"",account.Nickname??"",account.Account??"",account.Level,
                 LocalTime(server.LastLaunchAt)),
-            AccessOf(server),status,new UiHook(game.Hook,HookMessage(game)),SetupState(server,game),
+            AccessOf(server),server.Access=="banned"?BanText(server.Ban):null,status,new UiHook(game.Hook,HookMessage(game)),SetupState(server,game),
             DeveloperEndpointsState(server),DeveloperServerState(server,game));
     }
 
@@ -451,11 +531,15 @@ internal sealed partial class LauncherApp
         var executable=ExecutableOf(game.Id,description);
         var valid=true;
         try{description.CheckExecutable(executable);}catch(Exception){valid=false;}
-        var items=description.Settings.Where(item=>Developer||!item.Developer).Select(item=>item.Type switch
+        var items=description.Settings.Where(item=>Developer||!item.Developer).Select(item=>!item.Known
+            ?new UiSetting(item.Id!,item.Type!,item.Section!,item.Label!,"要更新启动器才能设置这一项",item.Developer,null,null,null,false,null,null,null,null)
+            :item.Type switch
         {
-            "import"=>new UiSetting(item.Id!,item.Type,item.Section!,item.Label!,ImportText(game.Id,item.Id!),item.Developer,null,item.Button,null),
+            "import"=>new UiSetting(item.Id!,item.Type,item.Section!,item.Label!,ImportText(game.Id,item.Id!),item.Developer,null,item.Button,null,
+                false,null,null,null,null),
             _=>new UiSetting(item.Id!,item.Type!,item.Section!,item.Label!,item.Hint,item.Developer,SettingValue(game.Id,item),null,
-                item.Type=="toggle"?Disabled(game.Id,description,item):null)
+                item.Type=="toggle"?Disabled(game.Id,description,item):null,Missing(game.Id,item),
+                item.Options?.Select(option=>new UiOption(option.Value,option.Label)).ToArray(),item.Min,item.Max,item.Type=="number"?item.Step??1:null)
         }).ToArray();
         return new UiSetup(LoginOf(server,description),description.CleansGameFolder,new UiExecutable(executable,valid,description.Executable.Name),items);
     }

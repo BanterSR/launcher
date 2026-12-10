@@ -45,7 +45,8 @@ internal sealed record UiLogin(bool Busy,string? Code,string? Error);
 // Title is the game name Momoko reports for the server (game id when unknown).
 // Icon and Background are the cached files of the links Momoko hands out
 // (https://media.momoko.example/...), empty until downloaded or when not set.
-// Access: ok, no_access (invite-only, no accepted invite) or unavailable.
+// Access: ok, no_access (invite-only, no accepted invite), banned (the passport is banned from the server; Ban says
+// until when and why) or unavailable.
 // Status: idle, launching, running, cleaning, or busy (another server of the
 // same game runs). Hook: the game's Hook package; Setup: what its game.json
 // describes, null until the package is ready.
@@ -61,6 +62,7 @@ internal sealed record UiServer(
     int Online,
     UiPlayer? Player,
     string Access,
+    string? Ban,
     string Status,
     UiHook Hook,
     UiSetup? Setup,
@@ -71,9 +73,8 @@ internal sealed record UiServer(
 // on the first ticket login). LastLaunch is a local time, empty when unknown.
 internal sealed record UiPlayer(string Id,string DisplayId,string Nickname,string Account,int Level,string LastLaunch);
 
-// State: loading, ready, unsupported (no Windows Hook package), outdated (the
-// package needs a newer launcher), behind (the package does not support this
-// launcher yet), locked (no server of the game can be played) or failed.
+// State: loading, ready, unsupported (no Windows Hook package), locked (no
+// server of the game can be played) or failed.
 // Message: what to tell the player, null when ready or loading.
 internal sealed record UiHook(string State,string? Message);
 
@@ -85,18 +86,34 @@ internal sealed record UiSetup(string Login,bool CleansGameFolder,UiExecutable E
 
 internal sealed record UiExecutable(string Path,bool Valid,string Name);
 
-// A settings item from game.json. Value: true/false for a toggle, a string for
-// a text item, null for an import. Hint: the item's hint, or for an import
-// what is imported. Disabled: why a toggle cannot be turned on now.
+// A settings item from game.json. Value: true/false for a toggle, a number for
+// a number item, a string for text, folder, file and select items (a folder or
+// file path is empty until chosen), null for an import or a type this launcher
+// does not know (Hint then says the launcher needs updating). Hint: the item's hint,
+// or for an import what is imported. Disabled: why a toggle cannot be turned on
+// now. Missing: a chosen folder or file no longer exists. Options: a select
+// item's choices; Min/Max/Step: a number item's range.
 internal sealed record UiSetting(string Id,string Type,string Section,string Label,string? Hint,bool Developer,JsonElement? Value,
-    string? Button,string? Disabled);
+    string? Button,string? Disabled,bool Missing,UiOption[]? Options,double? Min,double? Max,double? Step);
+
+internal sealed record UiOption(string Value,string Label);
 
 internal sealed record UiEndpoints(string Sdk,string Game,string Resource,string MomokoSdk,string MomokoGame,string MomokoResource);
 
 // UsedEndpoints: the server origins the game uses ("sdk", "game", "resource"),
-// the only ones the developer build shows and overrides. Hook: the local Hook
-// package used instead of Momoko's, empty for Momoko's.
-internal sealed record UiDeveloperServer(string LoginMethod,string Account,bool PasswordSaved,string[] UsedEndpoints,string Hook,string HookVersion);
+// the only ones the developer build shows and overrides. Hook: the game's Hook
+// package.
+internal sealed record UiDeveloperServer(string LoginMethod,string Account,bool PasswordSaved,string[] UsedEndpoints,UiDeveloperHook Hook);
+
+// The Hook package the developer build uses for a game. Source: local (dragged
+// onto the window, used instead of Momoko's), momoko, or empty when there is
+// none. Client: the game client version the package is for. Size: the package file (local) or its files together (momoko).
+// Sha256 and SavedAt only for a local package. The rest comes from game.json
+// and is empty while the package cannot be used.
+internal sealed record UiDeveloperHook(string Source,string Version,string Id,string Client,long Size,string Sha256,
+    string SavedAt,UiHookFile[] Files,string SignIn,string Inject,string Executable,string[] Endpoints,int Settings,int DeveloperSettings);
+
+internal sealed record UiHookFile(string Name,long Size);
 
 internal sealed record UiDeveloper(string Momoko,string ConfigMomoko,string Arguments,string Status,string Pid);
 

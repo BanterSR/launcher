@@ -38,7 +38,7 @@
    - 没有登录时先走通行证网页的正常登录，登录后回到授权页。
    - 授权页（`GET /api/v1/auth/client/pending?userCode=`，返回 `{game, server, device, userCode, verifyCode, choices, createTime, expireTime}`）显示客户端（游戏名，启动器为“Momoko 启动器”）、客户端选好的服务器、设备名与发起时间，`verifyCode` 为 true 时显示 `userCode`，提供“授权”和“拒绝”。
    - 客户端声明了游戏而没选服务器时，`choices` 为这款游戏里玩家能玩的服务器，玩家选一台（只有一台能启动时默认选中，不能启动的显示“暂时无法启动”、不能选）。
-   - 授权：`POST /api/v1/auth/client/approve {userCode, serverId}`（`serverId` 只在要玩家选服务器时用：须是这款游戏里玩家能用、能启动的服务器，否则 400 `PASSPORT_SERVER_NOT_FOUND`、`PASSPORT_LAUNCH_NO_ACCESS` 或 `PASSPORT_GAME_UNAVAILABLE`）；拒绝：`POST /api/v1/auth/client/deny {userCode}`。两个接口都需要网页会话的 Bearer。
+   - 授权：`POST /api/v1/auth/client/approve {userCode, serverId}`（`serverId` 只在要玩家选服务器时用：须是这款游戏里玩家能用、能启动的服务器，否则 400 `PASSPORT_SERVER_NOT_FOUND`、`PASSPORT_LAUNCH_NO_ACCESS`、`PASSPORT_LAUNCH_BANNED` 或 `PASSPORT_GAME_UNAVAILABLE`）；拒绝：`POST /api/v1/auth/client/deny {userCode}`。两个接口都需要网页会话的 Bearer。
    - `userCode` 不存在、已过期或已处理：404 `PASSPORT_AUTH_NOT_FOUND`。
 4. **领取：**客户端每隔 `interval` 秒调用 `POST /api/v1/auth/client/token {deviceCode}`，无需登录。
 
@@ -115,10 +115,11 @@
 - **account：**玩家在这台服务器上的游戏账号，由游戏服务器按通行证用户 id 给出；还没进过游戏、不能用或游戏服务器连不上时为 `null`。第一次申请票据登录时游戏服务器自动建号，客户端不需要也不能绑定或新建账号。
 - **access：**通行证能不能用这台服务器：
   - `ok`：能用（服务器公开，或玩家接受过这台服务器的邀请）；
-  - `no_access`：服务器仅邀请，玩家还没有接受过邀请。客户端引导玩家用浏览器打开通行证的 `{momoko}/invite` 输入邀请码，接受后刷新。
+  - `no_access`：服务器仅邀请，玩家还没有接受过邀请。客户端引导玩家用浏览器打开通行证的 `{momoko}/invite` 输入邀请码，接受后刷新；
+  - `banned`：通行证被禁止使用这台服务器（管理员在 Momoko 的通行证页面或 GM 玩家页封禁）。`ban` 给出截止时间 `until`（为空是永久）与原因 `reason`，客户端照着显示，不能开始游戏。
 - **ready：**服务器现在能不能启动；为 false 时客户端只提示“暂时无法启动”，不显示原因。
 
-  不让某个玩家玩，是在游戏里封禁：票据照常签发，游戏服务器在登录时拒绝。
+  封禁只在 Momoko：被封禁的通行证拿不到启动票据与 Hook 包；封禁时正在玩的，Momoko 让游戏服务器踢下线（游戏作废他的登录凭据），之后要重新申请票据。游戏服务器没有账号封禁。
 - **lastLaunchAt：**最近一次从客户端申请启动票据的时间。
 
 ### `GET /api/v1/launch/servers`
@@ -132,7 +133,7 @@
 
 返回这一台的 `PassportLaunchServer`，供单服务器客户端使用。
 
-- 玩家不能用时照常返回，`access` 为 `no_access`。
+- 玩家不能用时照常返回，`access` 为 `no_access` 或 `banned`。
 - 服务器不存在，或游戏不支持客户端启动：400 `PASSPORT_SERVER_NOT_FOUND`。
 
 ## 4. 游戏账号
@@ -150,6 +151,7 @@
   | --- | --- | --- |
   | 400 | `PASSPORT_SERVER_NOT_FOUND` | 服务器不存在或游戏不支持客户端启动 |
   | 400 | `PASSPORT_LAUNCH_NO_ACCESS` | 这台服务器要接受邀请才能玩 |
+  | 400 | `PASSPORT_LAUNCH_BANNED` | 通行证被禁止使用这台服务器 |
   | 400 | `PASSPORT_GAME_UNAVAILABLE` | 服务器暂时无法启动（没准备好或应用密钥不可用） |
 
 票据格式：
@@ -189,7 +191,6 @@ payload = {"aid":<appId>,"sid":<服务器 id>,"uid":<通行证用户 id>,"jti":<
 | --- | --- | --- |
 | 400 | `invalid request` | 请求体无效 |
 | 401 | `INVALID_TICKET` | 格式、签名、时间或 `aid` 不符，或票据已用过 |
-| 403 | `account banned` | 账号封禁中（gakumas） |
 
 gakumas 后续刷新照旧使用 `/securetoken/v1/token`。
 

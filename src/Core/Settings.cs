@@ -33,7 +33,6 @@ internal sealed class LauncherSettings
         settings.Games??=new();
         settings.Developer??=new();
         settings.Developer.Servers??=new();
-        settings.Developer.Hooks??=new();
         foreach(var game in settings.Games.Values)game.Values??=new();
         return settings;
     }
@@ -83,9 +82,6 @@ internal sealed class DeveloperSettings
     public string? Momoko { get; set; }
     public string Arguments { get; set; } = "";
     public Dictionary<string,DeveloperServer> Servers { get; set; } = new();
-    // A local, unencrypted Hook package (.mhook) per game id, used instead of
-    // the one from Momoko.
-    public Dictionary<string,string> Hooks { get; set; } = new();
 }
 
 internal sealed class DeveloperServer

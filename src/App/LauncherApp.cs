@@ -134,6 +134,7 @@ internal sealed partial class LauncherApp
                     Guard(()=>SetGameSetting(game,item,value));
                     break;
                 }
+                case "game.pick":Guard(()=>PickGameSetting(Text(root,"game"),Text(root,"item")));break;
                 case "game.import":{var game=Text(root,"game");var item=Text(root,"item");Run(()=>ImportAsync(game,item));break;}
                 case "hook.retry":{var game=Text(root,"game");Run(()=>LoadHookAsync(game));break;}
                 default:
